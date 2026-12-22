@@ -68,11 +68,12 @@ DEEPSEEK_OUTPUT_PRICE_PER_M = float(os.environ.get("DEEPSEEK_OUTPUT_PRICE_PER_M"
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.1-flash-lite")
 IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "google/gemini-2.5-flash-image")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "1200"))
-TTS_VOICE = os.environ.get("TTS_VOICE", "Callirrhoe")
+TTS_VOICE = os.environ.get("TTS_VOICE", "Charon")
 TTS_MODEL = os.environ.get("TTS_MODEL", "google/gemini-3.8-flash-tts")
 TTS_STYLE = (
-    "Spreek in zwaar Twents-Achterhoeks dialect, als een oude boer die binnensmonds mompelt, "
-    "zachte g, woordeinden inslikken, volg de fonetische spelling"
+    "Spreek als een 70-jarige norse oude boer: diepe, schorre, raspende stem, "
+    "zwaar Twents-Achterhoeks dialect, mompelt binnensmonds, zachte g, langzaam, "
+    "slikt woordeinden in, volg de fonetische spelling."
 )
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "30"))
 HISTORY_PROMPT_CHAR_LIMIT = int(os.environ.get("HISTORY_PROMPT_CHAR_LIMIT", "8000"))
@@ -334,9 +335,11 @@ _CHANGE_PATTERNS = [
 _CHANGE_RE = re.compile("|".join(_CHANGE_PATTERNS), re.IGNORECASE)
 
 _AUDIO_REQUEST_RE = re.compile(
-    r"\b(?:audio(?:fragment(?:en)?|clips?|bestanden?|berichten?|memo(?:'s)?|tjes?|s)?|"
-    r"geluidsfragment(?:en)?|stem(?:metje|pje)?|spraak(?:bericht|fragment)?|"
-    r"voice(?:bericht|message|clip|memo)?|tts|inspreken|ingesproken|voorlezen)\b"
+    r"\b(?:audio\w{0,14}|audi(?:bericht|bricht|fragment|clip|memo|tje)\w*|"
+    r"spraak\w{0,14}|voice\w{0,14}|"
+    r"geluid(?:s)?(?:fragment\w*|bericht\w*|clip\w*|opname\w*|memo\w*)|"
+    r"stem(?:metje|pje)?|"
+    r"tts|inspreken|ingesproken|voorlezen)\b"
     r"|\bspreek\s+(?:\w+\s+){0,2}in\b"
     r"|\blees\s+(?:\w+\s+){0,2}voor\b"
     r"|\blaat\s+(?:eens\s+|'s\s+|es\s+)?horen\b"
@@ -1831,6 +1834,9 @@ def build_context_block(*, spaces=None, members_text: str = "", now=None) -> str
         lines.append("Bekende Pi-spaces: (geen bekend).")
     if members_text:
         lines.append("Leden van deze Discord-server (naam + tag-id): " + members_text + ".")
+    lines.append(
+        "Noem mjmeijerman altijd 'Meester Mark' (aanspreking/begroeting), ook als hij in de ledenlijst staat."
+    )
     return "\n".join(lines)
 
 

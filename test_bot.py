@@ -597,6 +597,15 @@ def test_existing_features_and_flow():
     assert bot.filter_media_directives("maak een plaatje van een koe", d)["images"] == ["een koe"]
     assert bot.filter_media_directives("stuur een audiofragment", d)["audios"] == ["hoi"]
     assert bot.explicit_audio_request("stuur een audiofragment") and not bot.explicit_audio_request("hoi")
+    # typo-tolerante audio-aanvraag
+    assert bot.explicit_audio_request("ik wil graag dat je de grap maakt in een spraakberitcht")
+    assert bot.explicit_audio_request("stuur eens een spraakbricht")
+    assert bot.explicit_audio_request("maak er een audibericht van")
+    assert bot.explicit_audio_request("stuur een voicemessage")
+    assert bot.explicit_audio_request("stuur een geluidsfragment")
+    assert not bot.explicit_audio_request("wat vind je van graverobbers")
+    assert not bot.explicit_audio_request("dat geluid was hard zeg")
+    assert not bot.explicit_audio_request("hoi, hoe gaat het")
     assert bot.wants_image("maak een plaatje van een koe")
     assert bot.is_modification_request("wijzig de code") and not bot.author_is_owner("Piet")
     assert bot.author_is_owner("mjmeijerman")
@@ -633,6 +642,10 @@ def test_existing_features_and_flow():
         history=hist, token=""))
     assert "Piet (<@222>)" in text and "Klaas (<@444>)" in text
     assert "<@111>" not in text
+    ctx = bot.build_context_block(spaces={"discord"}, members_text="mjmeijerman (<@1>)")
+    assert "Meester Mark" in ctx
+    persona_text = bot.PERSONA_PATH.read_text(encoding="utf-8")
+    assert "Meester Mark" in persona_text
 
     # spaces koppeling
     c_ask = bot.parse_space_command("vraag discord: hoe gaat het")
