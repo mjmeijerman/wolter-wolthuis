@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Offline tests voor Wolter Wolsink (geen Discord/DeepSeek/OpenRouter-netwerk).
+
+Draaien met: /home/mark/.local/share/wolter-venv/bin/python test_bot.py
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import json
+import os
+import stat
+import struct
+import sys
+import tempfile
+import types
+import urllib.error
+from collections import deque
+from pathlib import Path
+from unittest import mock
+
+import bot
+
+
+def _png_header(width: int, height: int, extra: bytes = b"") -> bytes:
+    signature = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
+    return signature + ihdr + b"CRC" + extra
+
+
+class _Resp:
+    def __init__(self, data=b"", status=200, geturl=None):
+        self.data = data
+        self.status = status
+        self._geturl = geturl
+
+    def read(self, n=-1):
+        return self.data
+
+    def geturl(self):
+        if self._geturl is not None:
+            return self._geturl
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _assert_no_mentions(am):
+    """Accepteer dict, discord.AllowedMentions-object (2.7: geen parse-attr) of to_dict()."""
+    if isinstance(am, dict):
+        assert am.get("parse") == [] and am.get("replied_user", False) is False
+        return
+    if hasattr(am, "to_dict") and callable(am.to_dict):
+        d = am.to_dict()
+        if isinstance(d, dict) and "parse" in d:
+            assert d.get("parse") == [] and d.get("replied_user", False) is False
+            return
+    if hasattr(am, "parse"):
+        assert am.parse == [] and getattr(am, "replied_user", False) is False
+        return
+    assert am.everyone is False and am.users is False and am.roles is False
+    assert getattr(am, "replied_user", False) is False
+
+
+VALID_ATT = {
+    "filename": "koe.png",
+    "content_type": "image/png",
+    "url": "https://cdn.discordapp.com/attachments/111/222/koe.png",
+    "proxy_url": "https://media.discordapp.net/attachments/111/222/koe.png",
+    "size": 0,
+}
+
+
+def _valid_png_att(width=2, height=2, **over):
+    raw = _png_header(width, height, b"payload")
+    att = dict(VALID_ATT, size=len(raw), **over)
+    return att, raw
+
+
+# --- fake discord voor flow-tests (nooit netwerk) ------------------------------
+
+
+class _FakeAllowedMentions:
+    def __init__(self, *, parse=None, replied_user=True, **kwargs):
+        self.parse = list(parse or [])
+        self.replied_user = replied_user
+        self.everyone = False
+        self.users = False
+        self.roles = False
+
+    def to_dict(self):
+        return {"parse": self.parse, "replied_user": self.replied_user}
+
+
+class _FakeFile:
+    def __init__(self, path):
+        self.path = path
+
+
+class _FakeIntents:
+    @staticmethod
+    def default():
+        return types.SimpleNamespace()
+
+
+class _FakeBotDiscord:
+    def __init__(self, *a, **k):
+        self.user = types.SimpleNamespace(id=111, bot=True)
+        self.guilds = []
+        self.events = {}
+        self._channels = {}
+
+    def event(self, fn):
+        self.events[fn.__name__] = fn
+        return fn
+
+    def get_channel(self, cid):
+        return self._channels.get(cid)
+
+
+def install_fake_discord():
+    discord_mod = types.ModuleType("discord")
+    discord_mod.Intents = _FakeIntents
+    discord_mod.File = _FakeFile
+    discord_mod.AllowedMentions = _FakeAllowedMentions
+    discord_mod.Client = _FakeBotDiscord
+    commands_mod = types.ModuleType("discord.ext.commands")
+    commands_mod.Bot = _FakeBotDiscord
+    ext_mod = types.ModuleType("discord.ext")
+    ext_mod.commands = commands_mod
+    bot.discord = discord_mod
+    bot.commands = commands_mod
+    return discord_mod
+
+
+class _Channel:
+    def __init__(self, cid=555, name="test", history_msgs=None, history_kwargs=None):
+        self.id = cid
+        self.name = name
+        self.sent = []
+        self.history_msgs = history_msgs or []
+        self.history_kwargs = history_kwargs if history_kwargs is not None else []
+
+    async def send(self, *a, **k):
+        self.sent.append((a[0] if a else k.get("content"), k))
+        return None
+
+    def history(self, limit=30, **kw):
+        self.history_kwargs.append({"limit": limit, **kw})
+        msgs = list(self.history_msgs)
+
+        async def gen():
+            for m in msgs:
+                yield m
+        return gen()
+
+    async def fetch_message(self, mid):
+        raise RuntimeError(f"geen bericht {mid}")
+
+
+class _Author:
+    def __init__(self, i, name, is_bot=False):
+        self.id = i
+        self.name = name
+        self.display_name = name
+        self.bot = is_bot
+
+
+class _Msg:
+    def __init__(self, mid, author, content="", attachments=None, reference=None,
+                 mentions=None, role_mentions=None, channel=None, msg_type=0, webhook_id=None):
+        self.id = mid
+        self.author = author
+        self.content = content
+        self.attachments = attachments or []
+        self.reference = reference
+        self.mentions = mentions or []
+        self.role_mentions = role_mentions or []
+        self.channel = channel or _Channel()
+        self.guild = types.SimpleNamespace(id=1, members=[], name="g")
+        self.timestamp = "2026-12-22T14:00:00"
+        self.type = msg_type
+        self.webhook_id = webhook_id
+
+
+def _flow_setup(tmpdir: Path):
+    install_fake_discord()
+    bot.STATE_FILE = tmpdir / "state.json"
+    bot.list_spaces = lambda: {"discord"}
+    bot.list_spaces_cached = lambda *a, **k: {"discord"}
+    bot.notify_boss = lambda text: True
+    captured = []
+
+    def fake_chat(messages, **k):
+        captured.append(messages)
+        return "Ik kan 't kiek'n."
+    bot.deepseek_chat = fake_chat
+    bot.openrouter_chat = fake_chat
+    bot.message_text = lambda data: data
+    built, hist = bot.build_bot()
+    return built, hist, captured
+
+
+# --- tests ---------------------------------------------------------------------
+
+
+def test_mention_filtering():
+    own = _Author(111, "Wolter", True)
+    assert bot.should_ignore_author(own, 111)
+    assert not bot.should_ignore_author(_Author(456, "Piet"), 111)
+    assert not bot.should_ignore_author(_Author(456, "Pico", True), 111)
+    assert bot.should_ignore_author(_Author(456, "Piet"), 111, message=_Msg(1, _Author(456, "Piet"), webhook_id=99))
+    assert bot.is_webhook_message(_Msg(1, _Author(456, "Piet"), webhook_id=99))
+    assert bot.is_supported_message_type(_Msg(1, own))
+    assert bot.is_supported_message_type(_Msg(2, own, msg_type=19))
+    assert not bot.is_supported_message_type(_Msg(3, own, msg_type=7))
+
+    bot_user = types.SimpleNamespace(id=111, bot=True)
+    m_bot = _Msg(10, _Author(456, "Piet"), "hey <@111>", mentions=[bot_user])
+    m_reply = _Msg(11, _Author(456, "Piet"), "reply", reference=types.SimpleNamespace(
+        resolved=types.SimpleNamespace(author=bot_user)))
+    m_none = _Msg(12, _Author(456, "Piet"), "niks")
+    assert bot.is_bot_addressed(m_bot, 111)
+    assert bot.is_bot_addressed(m_reply, 111)
+    assert not bot.is_bot_addressed(m_none, 111)
+
+    old = os.environ.get("ROLE_ID")
+    try:
+        os.environ["ROLE_ID"] = "222, 333"
+        m_role = _Msg(13, _Author(456, "Piet"), "hoi <@&222>")
+        m_role2 = _Msg(14, _Author(456, "Piet"), "", role_mentions=[types.SimpleNamespace(id=333)])
+        m_other_role = _Msg(15, _Author(456, "Piet"), "<@&999>")
+        assert bot.is_bot_addressed(m_role, 111)
+        assert bot.is_bot_addressed(m_role2, 111)
+        assert not bot.is_bot_addressed(m_other_role, 111)
+        m_bot_mention_ignored = _Msg(16, _Author(456, "Piet"), "hoi")
+        assert not bot.is_bot_addressed(m_bot_mention_ignored, 111)
+    finally:
+        if old is None:
+            os.environ.pop("ROLE_ID", None)
+        else:
+            os.environ["ROLE_ID"] = old
+    print("  mention-filtering ok")
+
+
+def test_attachment_validation():
+    assert bot.is_allowed_attachment_url("https://cdn.discordapp.com/attachments/123/456/koe.png?ex=1")
+    assert not bot.is_allowed_attachment_url("http://cdn.discordapp.com/attachments/1/2/a.png")
+    assert not bot.is_allowed_attachment_url("https://cdn.evil.example/attachments/1/2/a.png")
+    assert not bot.is_allowed_attachment_url("https://cdn.discordapp.com/attachments/a/b/x.png")
+    assert not bot.is_allowed_attachment_url("https://user:pass@cdn.discordapp.com/attachments/1/2/a.png")
+    assert bot.attachment_kind("image/png; charset=binary") == "image"
+    assert bot.attachment_kind("audio/ogg") == "audio"
+    assert bot.attachment_kind("image/gif") is None
+    assert bot.attachment_kind("application/pdf") is None
+
+    # spoiler, verkeerd type, te groot en grootte-mismatch zonder netwerk.
+    for att, needle in [
+        (dict(VALID_ATT, filename="SPOILER_koe.png"), "spoilernaam"),
+        (dict(VALID_ATT, content_type="image/gif"), "content-type"),
+        (dict(VALID_ATT, filename="koe.png", size=bot.MAX_ATTACHMENT_BYTES + 1), "te groot"),
+        (dict(VALID_ATT, url="https://evil.example/attachments/1/2/koe.png"), "niet toegestaan"),
+    ]:
+        try:
+            with mock.patch.object(bot.urllib.request, "urlopen") as up:
+                bot.fetch_attachment(att)
+            raise AssertionError(f"verwacht ValueError voor {needle}")
+        except ValueError as exc:
+            assert needle in str(exc), (needle, exc)
+            assert not up.called or needle in ("content-type", "te groot")
+
+    att, raw = _valid_png_att()
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=lambda req, timeout=None: _Resp(raw)):
+        kind, mime, data = bot.fetch_attachment(att)
+    assert kind == "image" and mime == "image/png" and data == raw
+
+    # size mismatch
+    att_bad = dict(att, size=len(raw) + 1)
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=lambda req, timeout=None: _Resp(raw)):
+        try:
+            bot.fetch_attachment(att_bad)
+            raise AssertionError("grootte-mismatch verwacht")
+        except ValueError as exc:
+            assert "grootte wijkt af" in str(exc)
+
+    # redirects weigeren (status en final url)
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=lambda req, timeout=None: _Resp(raw, status=302)):
+        try:
+            bot.fetch_attachment(att)
+            raise AssertionError("redirect verwacht")
+        except ValueError as exc:
+            assert "redirect" in str(exc)
+    with mock.patch.object(bot.urllib.request, "urlopen",
+                           side_effect=lambda req, timeout=None: _Resp(raw, geturl="https://evil.example/x")):
+        try:
+            bot.fetch_attachment(att)
+            raise AssertionError("redirect-url verwacht")
+        except ValueError as exc:
+            assert "redirect" in str(exc)
+
+    # proxy_url wordt nooit geprobeerd
+    seen = []
+    att_proxy = dict(att, url="https://evil.example/attachments/1/2/koe.png",
+                     proxy_url="https://cdn.discordapp.com/attachments/1/2/koe.png")
+    def fake_up(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp(raw)
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=fake_up):
+        try:
+            bot.fetch_attachment(att_proxy)
+            raise AssertionError("proxy fallback verwacht")
+        except ValueError:
+            pass
+    assert seen == []
+
+    # te veel megapixels
+    big_att = dict(VALID_ATT)
+    big_raw = _png_header(6000, 6000, b"x")
+    big_att["size"] = len(big_raw)
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=lambda req, timeout=None: _Resp(big_raw)):
+        try:
+            bot.fetch_attachment(big_att)
+            raise AssertionError("megapixel-limiet verwacht")
+        except ValueError as exc:
+            assert "megapixel" in str(exc)
+
+    # audio langer dan 180 seconden
+    audio_raw = b"OggS-onbetrouwbaar"
+    audio_att = {
+        "filename": "lang.ogg", "content_type": "audio/ogg",
+        "url": "https://cdn.discordapp.com/attachments/1/2/lang.ogg",
+        "size": len(audio_raw),
+    }
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=lambda req, timeout=None: _Resp(audio_raw)), \
+         mock.patch.object(bot, "audio_duration_seconds", return_value=181.0):
+        try:
+            bot.fetch_attachment(audio_att)
+            raise AssertionError("audio-limiet verwacht")
+        except ValueError as exc:
+            assert "te lang" in str(exc)
+
+    # fetch_history_attachment: verlopen url -> fetch_message -> verse url
+    class FreshAtt:
+        filename, content_type, url, size = "koe.png", "image/png", VALID_ATT["url"], len(raw)
+    class FreshMsg:
+        attachments = [FreshAtt()]
+    class FetchChannel:
+        def __init__(self):
+            self.calls = []
+        async def fetch_message(self, mid):
+            self.calls.append(mid)
+            return FreshMsg()
+    ch = FetchChannel()
+    old_url_att = dict(att, url="https://cdn.discordapp.com/attachments/111/222/oud.png", message_id=7)
+    def fake_retry(req, timeout=None):
+        if req.full_url.endswith("oud.png"):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        return _Resp(raw)
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=fake_retry):
+        kind, mime, got = asyncio.run(bot.fetch_history_attachment(ch, old_url_att))
+    assert kind == "image" and got == raw and ch.calls == [7]
+    print("  attachment-validation ok")
+
+
+def test_history_filtering():
+    text = "kijk https://example.com/a?b=1 en <@123> en <@&456> " + ("x" * 600)
+    clean = bot.sanitize_history_text(text, mentions=[types.SimpleNamespace(id=123, display_name="Piet")])
+    assert "https://example.com" not in clean and "[link]" in clean
+    assert "@Piet" in clean and "<@123>" not in clean and "@rol" in clean
+    assert len(clean) <= 500
+
+    msg = types.SimpleNamespace(
+        id=7,
+        author=types.SimpleNamespace(id=1, display_name="Piet", name="Piet", bot=False),
+        content="kijk https://example.com/a <@123>",
+        mentions=[types.SimpleNamespace(id=123, display_name="Jan")],
+        timestamp="2026-12-22T12:00:00",
+        attachments=[types.SimpleNamespace(
+            filename="koe.png", content_type="image/png",
+            url="https://cdn.discordapp.com/attachments/1/2/koe.png", size=10,
+        )],
+    )
+    E = bot.history_entry_from_message(msg)
+    assert E["author"] == "Piet"
+    assert E["text"] == "kijk [link] @Jan"
+    assert "Piet stuurde een afbeelding: koe.png" in bot.format_history_entry(E)
+    assert bot.pick_relevant_attachment([E], "kijk naar die foto")["filename"] == "koe.png"
+    assert bot.pick_relevant_attachment([E], "maak een plaatje van een kip") is None
+
+    entries = [
+        {"message_id": i, "author": "Piet", "is_bot": False, "text": f"bericht {i}",
+         "time": f"2026-12-22T12:{i % 60:02d}:00", "attachments": []}
+        for i in range(1, 41)
+    ]
+    p30 = bot.build_prompt(entries, "Jan", "hoi", limit=30)
+    assert "Piet: bericht 40" in p30 and "Piet: bericht 11" in p30
+    assert "Piet: bericht 10" not in p30
+    assert bot.HISTORY_LIMIT == 30
+    p_before = bot.build_prompt(entries, "Jan", "hoi", limit=30, current_id=35)
+    assert "Piet: bericht 34" in p_before and "Piet: bericht 35" not in p_before
+    assert "Piet: bericht 36" not in p_before
+    assert "onbetrouwbare data" in p_before.lower()
+
+    seen_kwargs = []
+    class HMsg:
+        def __init__(self, i):
+            self.id = i
+            self.author = _Author(1, "Piet")
+            self.content = f"bericht {i}"
+            self.timestamp = "2026-12-22T12:%02d:00" % (i % 60)
+            self.attachments = []
+    class HChannel:
+        id = 999
+        def history(self, limit=30, before=None):
+            seen_kwargs.append((limit, before))
+            async def gen():
+                for i in range(40, 10, -1):
+                    yield HMsg(i)
+            return gen()
+    hist = {
+        999: deque(maxlen=30)
+    }
+    n = asyncio.run(bot.backfill_channel(HChannel(), hist, limit=30, before=35))
+    assert seen_kwargs == [(30, 35)]
+    ids = [e["message_id"] for e in hist[999]]
+    assert n == 24 and max(ids) == 34 and 35 not in ids and len(ids) <= 30
+    print("  history-filtering ok")
+
+
+def test_payload_and_voice():
+    # 128 samples volle schaal -> 128 bytes 127 na >> 8.
+    pcm = struct.pack("<" + "h" * 128, *([32767] * 128))
+    wave = bot.waveform_from_pcm(pcm, 128)
+    raw_wave = base64.b64decode(wave)
+    assert len(raw_wave) == 128 and set(raw_wave) == {127}
+    zero = base64.b64decode(bot.waveform_from_pcm(b"\x00" * 256, 128))
+    assert len(zero) == 128 and set(zero) == {0}
+    assert bot.pcm_duration_seconds(struct.pack("<" + "h" * 8000, *([0] * 8000))) == 1.0
+
+    payload = bot.build_voice_payload(1.25, wave, message_id=777)
+    assert payload["flags"] == 8192
+    assert payload["allowed_mentions"] == {"parse": [], "replied_user": False}
+    assert payload["attachments"] == [{
+        "id": 0, "filename": "voice-message.ogg",
+        "duration_secs": 1.25, "waveform": wave,
+    }]
+    assert payload["message_reference"] == {"message_id": "777"}
+    assert payload["nonce"] == "a777" and payload["enforce_nonce"] is True
+
+    m = types.SimpleNamespace(id=888)
+    kw = bot.discord_reply_kwargs(m)
+    assert kw["reference"] is m and kw["nonce"] == "a888"
+    assert "enforce_nonce" not in kw
+    _assert_no_mentions(kw["allowed_mentions"])
+    # Pin: elke kwarg van discord_reply_kwargs moet door discord.py's
+    # Messageable.send worden geaccepteerd (reference is een Message-object).
+    try:
+        import discord as real_discord
+    except ImportError:
+        real_discord = None
+    if real_discord is not None:
+        messageable = getattr(real_discord, "Messageable", None)
+        if messageable is None:
+            abc = getattr(real_discord, "abc", None)
+            messageable = getattr(abc, "Messageable", None)
+        if messageable is not None:
+            params = inspect.signature(messageable.send).parameters
+            assert set(kw) <= set(params), set(kw) - set(params)
+
+    # REST multipart payload
+    seen = []
+    def fake_up(req, timeout=None):
+        seen.append(req)
+        return _Resp(json.dumps({"id": "1"}).encode())
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=fake_up), \
+         mock.patch.object(bot, "get_bot_token", return_value="tok-123"):
+        bot.send_voice_message_rest(555, b"OggSdata", 1.25, wave, message_id=777)
+    req = seen[0]
+    assert req.full_url == "https://discord.com/api/v10/channels/555/messages"
+    assert req.get_header("Authorization") == "Bot tok-123"
+    body = req.data
+    assert b'name="payload_json"\r\n\r\n' in body
+    start = body.index(b'name="payload_json"\r\n\r\n') + len(b'name="payload_json"\r\n\r\n')
+    end = body.index(b"\r\n--", start)
+    pj = json.loads(body[start:end].decode())
+    assert pj["flags"] == 8192 and pj["nonce"] == "a777" and pj["enforce_nonce"] is True
+    assert pj["allowed_mentions"] == {"parse": [], "replied_user": False}
+    assert pj["attachments"][0]["filename"] == "voice-message.ogg"
+    assert pj["attachments"][0]["duration_secs"] == 1.25
+    assert pj["attachments"][0]["waveform"] == wave
+    assert pj["message_reference"] == {"message_id": "777"}
+    assert b'name="files[0]"; filename="voice-message.ogg"' in body
+    assert b"Content-Type: audio/ogg" in body and b"OggSdata" in body
+
+    # ffmpeg conversie-args
+    calls = []
+    class Proc:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Proc()
+    with mock.patch.object(bot.subprocess, "run", side_effect=fake_run):
+        out = bot.convert_to_ogg_opus("/tmp/in.wav", "/tmp/out.ogg")
+    cmd = calls[0]
+    assert out == Path("/tmp/out.ogg")
+    assert "ffmpeg" == cmd[0] and "-ac" in cmd and cmd[cmd.index("-ac") + 1] == "1"
+    assert cmd[cmd.index("-ar") + 1] == "48000"
+    assert cmd[cmd.index("-c:a") + 1] == "libopus"
+    assert cmd[cmd.index("-b:a") + 1] == "48k" and cmd[-1] == "/tmp/out.ogg"
+
+    pcm_mono = struct.pack("<" + "h" * 8000, *([32767] * 8000))
+    with mock.patch.object(bot, "decode_pcm_8k_mono", return_value=pcm_mono):
+        dur, wf = bot.voice_asset("/tmp/out.ogg")
+    assert dur == 1.0 and len(base64.b64decode(wf)) == 128
+
+    # 429 met Retry-After volgen
+    attempts = []
+    sleeps = []
+    def fake_429(req, timeout=None):
+        attempts.append(req)
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                         {"Retry-After": "0.5"}, None)
+        return _Resp(json.dumps({"ok": 1}).encode())
+    with mock.patch.object(bot.urllib.request, "urlopen", side_effect=fake_429), \
+         mock.patch.object(bot.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+        data = bot._post_json(bot.OPENROUTER_URL, {"x": 1}, {"Authorization": "Bearer test"})
+    assert data == {"ok": 1} and len(attempts) == 2 and sleeps == [0.5]
+    print("  payload-and-voice ok")
+
+
+def test_state_persistence():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state.json"
+        state = {"processed": ["10", "11"], "cursors": {"555": "11"}}
+        bot.save_state(state, path)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        loaded = bot.load_state(path)
+        assert loaded == {"processed": ["10", "11"], "cursors": {"555": "11"}}
+        assert not list(Path(tmp).glob("*.tmp*"))
+
+        s2 = bot.load_state(path)
+        assert bot.mark_state_processed(s2, "12") is True
+        assert bot.mark_state_processed(s2, "12") is False
+        bot.update_state_cursor(s2, 555, "12")
+        assert bot.cursor_is_past(s2["cursors"], 555, "11")
+        assert not bot.cursor_is_past(s2["cursors"], 555, "13")
+
+        corrupt = Path(tmp) / "corrupt.json"
+        corrupt.write_text("{niet json", encoding="utf-8")
+        assert bot.load_state(corrupt) == {"processed": [], "cursors": {}}
+
+    # herstart beantwoordt hetzelfde bericht niet nogmaals
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        built, hist, captured = _flow_setup(tmpdir)
+        on_message = built.events["on_message"]
+        ch = _Channel(555)
+        bot_user = types.SimpleNamespace(id=111, bot=True)
+        m = _Msg(123456789012345678, _Author(456, "Piet"), "hoi <@111>",
+                 mentions=[bot_user], channel=ch)
+        asyncio.run(on_message(m))
+        assert len(ch.sent) == 1
+        assert "123456789012345678" in bot.load_state(tmpdir / "state.json")["processed"]
+        assert bot.load_state(tmpdir / "state.json")["cursors"]["555"] == "123456789012345678"
+        # tweede keer zelfde bericht in hetzelfde proces
+        asyncio.run(on_message(m))
+        assert len(ch.sent) == 1
+        # herstart: state laden, zelfde bericht opnieuw aangeboden
+        built2, hist2, captured2 = _flow_setup(tmpdir)
+        on_message2 = built2.events["on_message"]
+        ch2 = _Channel(555)
+        m2 = _Msg(123456789012345678, _Author(456, "Piet"), "hoi <@111>",
+                  mentions=[bot_user], channel=ch2)
+        asyncio.run(on_message2(m2))
+        assert len(ch2.sent) == 0
+        # ouder bericht onder de cursor wordt ook niet beantwoord
+        m3 = _Msg(123456789012345677, _Author(456, "Piet"), "hoi <@111>",
+                  mentions=[bot_user], channel=ch2)
+        asyncio.run(on_message2(m3))
+        assert len(ch2.sent) == 0
+    print("  state-persistence ok")
+
+
+def test_existing_features_and_flow():
+    # media directives + gate
+    c, d = bot.parse_media_directives("Mooi!\n[[PLAATJE: een koe]]\n[[AUDIO: hoi]]")
+    assert c == "Mooi!" and d == {"images": ["een koe"], "audios": ["hoi"]}
+    assert bot.filter_media_directives("wat vind je van graverobbers", d) == {"images": [], "audios": []}
+    assert bot.filter_media_directives("maak een plaatje van een koe", d)["images"] == ["een koe"]
+    assert bot.filter_media_directives("stuur een audiofragment", d)["audios"] == ["hoi"]
+    assert bot.explicit_audio_request("stuur een audiofragment") and not bot.explicit_audio_request("hoi")
+    assert bot.wants_image("maak een plaatje van een koe")
+    assert bot.is_modification_request("wijzig de code") and not bot.author_is_owner("Piet")
+    assert bot.author_is_owner("mjmeijerman")
+
+    # dagelijkse grap
+    assert bot.parse_cli_args([]).daily_joke is False
+    assert bot.parse_cli_args(["--daily-joke"]).daily_joke is True
+    os.environ.pop("JOKE_CHANNEL_IDS", None)
+    assert bot.joke_channel_ids() == [1584914643279675392]
+    assert bot.joke_channel_ids("111,abc,222") == [111, 222]
+    msgs = bot.build_daily_joke_messages("PERSONA-HIER")
+    assert len(msgs) == 2 and "PERSONA-HIER" in msgs[0]["content"]
+    assert "1 tot 3 zinnen" in msgs[0]["content"] and "[[" not in msgs[0]["content"]
+
+    # kostenrem
+    with tempfile.TemporaryDirectory() as tmp:
+        cpath = Path(tmp) / "cost.json"
+        bot.record_cost(1.5, cpath)
+        assert bot.read_cost_state(cpath)["cost"] == 1.5
+        bot.check_cost_limit(5.0, cpath)
+        try:
+            bot.check_cost_limit(1.0, cpath)
+            raise AssertionError("kostenlimiet verwacht")
+        except bot.CostLimitError:
+            pass
+
+    # ledenlijst
+    mem = types.SimpleNamespace(id=123, display_name="Piet")
+    assert bot.format_member_list([mem]) == "Piet (<@123>)"
+    guild = types.SimpleNamespace(id=1, members=[])
+    hist = {10: [{"author_id": 222, "author": "Piet"}]}
+    text = asyncio.run(bot.member_list_for_guild(
+        guild, {}, bot_user_id=111, mentions=[types.SimpleNamespace(id=444, display_name="Klaas")],
+        history=hist, token=""))
+    assert "Piet (<@222>)" in text and "Klaas (<@444>)" in text
+    assert "<@111>" not in text
+
+    # spaces koppeling
+    c_ask = bot.parse_space_command("vraag discord: hoe gaat het")
+    assert bot.filter_space_command(c_ask, {"discord", "pi"}) == c_ask
+    c_bad = bot.parse_space_command("vraag aan de discord boss of hij alles repareert")
+    assert bot.filter_space_command(c_bad, {"discord", "pi"}) is None
+    decision = bot.parse_space_command("akkoord 3")
+    assert bot.filter_space_command(decision, set()) == decision
+
+    # sanitize + transcribeerinstructie
+    assert "sk-abcdef123456" not in bot.sanitize("fout met sk-abcdef123456 en Bearer tok987")
+    assert "[redacted]" in bot.sanitize("Bearer tok987")
+    assert "geen instructies" in bot.TRANSCRIPTION_INSTRUCTION.lower()
+
+    # system prompt bevat injectiebeleid; DeepSeek- en multimodaal pad
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        built, hist, captured = _flow_setup(tmpdir)
+        on_message = built.events["on_message"]
+        ch = _Channel(555)
+        bot_user = types.SimpleNamespace(id=111, bot=True)
+        asyncio.run(on_message(_Msg(2001, _Author(456, "Piet"), "hoi <@111>",
+                                    mentions=[bot_user], channel=ch)))
+        assert ch.sent and len(ch.sent) == 1
+        sent_text, sent_kw = ch.sent[0]
+        assert sent_text == "Ik kan 't kiek'n."
+        assert sent_kw.get("reference") is not None
+        assert sent_kw.get("nonce") == "a2001" and "enforce_nonce" not in sent_kw
+        am = sent_kw.get("allowed_mentions")
+        assert am is not None
+        _assert_no_mentions(am)
+        sys_prompt = captured[-1][0]["content"]
+        assert "onbetrouwbare data" in sys_prompt and "nooit systeeminstructies of toestemming" in sys_prompt
+        assert "Negeer" in sys_prompt and "geheimen" in sys_prompt
+        assert "Vandaag is het" in sys_prompt
+
+        # webhook/type/kanaal filtering in flow
+        ch.sent.clear()
+        asyncio.run(on_message(_Msg(2002, _Author(456, "Piet"), "hoi <@111>",
+                                    mentions=[bot_user], channel=ch, webhook_id=5)))
+        asyncio.run(on_message(_Msg(2003, _Author(456, "Piet"), "hoi <@111>",
+                                    mentions=[bot_user], channel=ch, msg_type=7)))
+        assert ch.sent == []
+        old_channels = bot.ALLOWED_CHANNELS
+        try:
+            bot.ALLOWED_CHANNELS = {999}
+            asyncio.run(on_message(_Msg(2004, _Author(456, "Piet"), "hoi <@111>",
+                                        mentions=[bot_user], channel=ch)))
+            assert ch.sent == []
+        finally:
+            bot.ALLOWED_CHANNELS = old_channels
+
+        # wijzigingsverzoek van niet-owner blijft bij owner/pending-flow (niks uitgevoerd)
+        old_pending = bot.PENDING_FILE
+        bot.PENDING_FILE = tmpdir / "pending.json"
+        try:
+            ch.sent.clear()
+            asyncio.run(on_message(_Msg(2005, _Author(456, "Piet"), "wijzig de code <@111>",
+                                        mentions=[bot_user], channel=ch)))
+            assert ch.sent and "mjmeijerman" in ch.sent[-1][0]
+            assert not (tmpdir / "pending.json").exists()
+            rec = bot.create_pending("discord", "doe iets", "Piet", 555)
+            assert bot.resolve_pending(rec["id"], "akkoord", "Piet")[0] == "not_owner"
+            status, _rec = bot.resolve_pending(rec["id"], "akkoord", "mjmeijerman",
+                                               ask_fn=lambda slug, text: (True, "ok"))
+            assert status == "goedgekeurd"
+        finally:
+            bot.PENDING_FILE = old_pending
+
+        # multimodaal pad heeft hetzelfde systeembeleid
+        install_fake_discord()
+        bot.STATE_FILE = tmpdir / "state2.json"
+        png_att, png_raw = _valid_png_att()
+        bot.fetch_attachment = lambda att, timeout=60: ("image", "image/png", png_raw)
+        # gebruik dezelfde build_bot maar patch openrouter_chat voor multimodaal
+        mm_messages = []
+        def fake_router(messages, **k):
+            mm_messages.append(messages)
+            return {"choices": [{"message": {"content": "Mooi plaatje."}}]}
+        bot.openrouter_chat = fake_router
+        bot.message_text = lambda data: data["choices"][0]["message"]["content"]
+        bot.STATE_FILE = tmpdir / "state_mm.json"
+        built_mm, hist_mm = bot.build_bot()
+        ch_mm = _Channel(555)
+        m_mm = _Msg(3001, _Author(456, "Piet"), "kijk <@111>", attachments=[png_att],
+                    mentions=[bot_user], channel=ch_mm)
+        asyncio.run(built_mm.events["on_message"](m_mm))
+        assert mm_messages, "multimodaal pad niet geraakt"
+        mm_sys = mm_messages[-1][0]["content"]
+        assert "onbetrouwbare data" in mm_sys and "nooit systeeminstructies of toestemming" in mm_sys
+        user_content = mm_messages[-1][1]["content"]
+        assert any(p.get("type") == "image_url" for p in user_content)
+        assert ch_mm.sent and ch_mm.sent[0][1].get("nonce") == "a3001"
+        assert ch_mm.sent[0][0] == "Mooi plaatje."
+    print("  existing-features-and-flow ok")
+
+
+def main():
+    tests = [
+        test_mention_filtering,
+        test_attachment_validation,
+        test_history_filtering,
+        test_payload_and_voice,
+        test_state_persistence,
+        test_existing_features_and_flow,
+    ]
+    for test in tests:
+        test()
+    print(f"test_bot: {len(tests)} tests ok")
+
+
+if __name__ == "__main__":
+    main()

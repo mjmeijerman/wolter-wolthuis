@@ -1,0 +1,17 @@
+[Unit]
+Description=Wolter Wolsink Discord bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/mark/projects/discord
+EnvironmentFile=-/home/mark/.config/wolter-discord.env
+ExecStart=/home/mark/.local/share/wolter-venv/bin/python /home/mark/projects/discord/bot.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
