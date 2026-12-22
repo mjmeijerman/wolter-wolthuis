@@ -11,7 +11,7 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
 - **Kanaalgeschiedenis (in-memory, per kanaal)**: elk bericht wordt bewaard met auteur, tekst, tijd en bijlagen (filename, content_type, url). Bij opstart (voor bekende kanalen) en bij het eerste bericht in een kanaal haalt `backfill_channel` berichten vóór het huidige bericht op via `channel.history(limit=HISTORY_LIMIT, before=<message.id>)`. `HISTORY_LIMIT` staat standaard op 30 (env-instelbaar) en haalt de nieuwste berichten op (zonder `oldest_first`). Elke berichttekst wordt gesanitiseerd (`sanitize_history_text`): max 500 tekens, URLs worden `[link]` en mentions worden `@naam`; de prompt markeert de geschiedenis als achtergrond/onbetrouwbare data. Bij een mention krijgt het model de recente berichten van andere gebruikers in de prompt (begrensd tot `HISTORY_PROMPT_CHAR_LIMIT`, standaard 8000 tekens: de recentste entries die passen, oudere eruit), met bijlagen expliciet genoemd ("Piet stuurde een afbeelding: koe.png"). Vraagt iemand naar een eerder plaatje/audio ("kijk naar die foto", "beluister dat fragment", "wat was dat plaatje van net"), dan kiest `pick_relevant_attachment` de laatste passende bijlage en wordt die via de opgeslagen url opgehaald (plaatje als `image_url`, audio getranscribeerd als tekstregel in de prompt). Elke opgeslagen bijlage draagt het `message_id` van zijn bericht; faalt de download (bijv. een verlopen CDN-url, 403/404), dan haalt `fetch_history_attachment` het bericht opnieuw op via `channel.fetch_message(message_id)` en probeert de verse attachment-url.
 - **Echte Discord-spraakberichten**: TTS-audio wordt met ffmpeg geconverteerd naar Ogg Opus (mono, 48 kHz, libopus ~48 kbit/s), daarna worden duur en een 128-punts waveform (PCM 8 kHz s16le, pieken `>> 8`, base64) berekend. `send_voice_message_rest` post het via Discord REST multipart (`payload_json` met `flags: 8192`, `attachments: [{id: 0, filename: "voice-message.ogg", duration_secs, waveform}]`, `files[0]` = ogg, `allowed_mentions: {parse: [], replied_user: false}`) en alleen bij een expliciet audioverzoek. Faalt REST-multipart, dan volgt een fallback naar de .wav-bijlage zoals vroeger, met de reden in het log.
 - **Geen pings, reply-relatie en idempotent**: antwoorden gaan als reply op het bericht (`reference` / `message_reference`), met `allowed_mentions` parse `[]` en `replied_user: false`, `nonce` (`"a" + message_id`); de REST-spraakpayload houdt daarnaast `enforce_nonce: true`. Verwerkte message-ids en een per-kanaal cursor worden atomair (tmp+rename, mode 600) bewaard in `~/.local/state/wolter/state.json` (`WOLTER_STATE_FILE`), bij start geladen en in-memory versneld, zodat een herstart geen bericht dubbel beantwoordt.
-- **Stem** op verzoek: `openrouter-tts.py` via het OpenRouter speech-endpoint (`POST https://openrouter.ai/api/v1/audio/speech`) met model `google/gemini-3.8-flash-tts` en stem `Callirrhoe`; `TTS_STYLE` gaat als `instructions` mee ('Spreek in zwaar Twents-Achterhoeks dialect, als een oude boer die binnensmonds mompelt, zachte g, woordeinden inslikken, volg de fonetische spelling'). Het script valt zelf terug op die defaults als oude args meekomen.
+- **Stem** op verzoek: `openrouter-tts.py` via het OpenRouter speech-endpoint (`POST https://openrouter.ai/api/v1/audio/speech`) met model `google/gemini-3.8-flash-tts` en stem `Charon`; `TTS_STYLE` gaat als `instructions` mee ('Spreek als een 70-jarige norse oude boer: diepe, schorre, raspende stem, zwaar Twents-Achterhoeks dialect, mompelt binnensmonds, zachte g, langzaam, slikt woordeinden in, volg de fonetische spelling.'). Het script valt zelf terug op die defaults als oude args meekomen.
 - **Plaatjes** op verzoek via OpenRouter `google/gemini-2.5-flash-image` (`modalities: ["text", "image"]`).
 - **Media-directives**: het model vraagt plaatjes/audio zelf aan in zijn antwoord met
   `[[PLAATJE: <korte Engelse beeldprompt>]]` en/of `[[AUDIO: <uit te spreken tekst>]]` (elk op een eigen
@@ -22,9 +22,11 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
   zeggen zonder dat er echt een plaatje of audio volgt.
 - **Strikte media-gate (`filter_media_directives`)**: het model zet soms uit zichzelf een
   `[[AUDIO: ...]]`- of `[[PLAATJE: ...]]`-directive in zijn antwoord. Server-side telt alleen een
-  expliciet verzoek in het inkomende bericht: audio alleen bij woorden als audio(fragment),
-  geluidsfragment, stem(metje), spreek in, inspreken, spraak, voice, tts, voorlezen, laat (eens)
-  horen, hoor je stem of "stuur ... audio/stem" (`explicit_audio_request`); een plaatje alleen bij
+  expliciet verzoek in het inkomende bericht: audio alleen bij woorden als audio..., spraak...,
+  voice..., geluid(s)fragment/bericht/clip/opname, stem(metje), spreek in, inspreken, tts,
+  voorlezen, laat (eens) horen, hoor je stem of "stuur ... audio/stem" (`explicit_audio_request`),
+  typo-tolerant op de stammen (`spraakberitcht` telt als audioverzoek; gewoon tekst over 'geluid'
+  niet); een plaatje alleen bij
   `wants_image` (plaatje/foto/afbeelding/tekening/beeld + verzoek). Zonder verzoek worden directives
   gestript en is er ook geen fallback. Een gewoon gesprek blijft dus tekst-only.
 - Audio en plaatjes alleen op expliciet verzoek, met cooldown en daglimiet. Vraagt iemand in één bericht om zowel audio als een plaatje, dan komen beide als bijlagen mee.
@@ -52,6 +54,8 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
   `message.mentions`, de auteurs uit de kanaalgeschiedenis, de auteur van een gerefereerd bericht
   en de bot/user uit `on_ready`; gededupliceerd op id en de eigen bot-id eruit. Zo kan hij de
   datum/tijd noemen, zeggen welke spaces er zijn en iemand taggen met `<@USER_ID>`.
+  De contextregel en `persona.md` schrijven voor dat **mjmeijerman** altijd **Meester Mark**
+  genoemd wordt (aanspreking/begroeting).
 - **Ongeldige space-slug valt terug op chat**: `filter_space_command` behandelt `vraag ...` /
   `opdracht aan ...` alleen als commando als de slug in `list_spaces()` bestaat; anders gaat de
   tekst als gewone chat naar het model in plaats van `Die space ken ik nie: '...'`.
@@ -288,10 +292,10 @@ PY
 ```bash
 python3 - <<'PY'
 import bot
-assert bot.TTS_VOICE == "Callirrhoe"
+assert bot.TTS_VOICE == "Charon"
 assert bot.TTS_MODEL == "google/gemini-3.8-flash-tts"
-assert bot.TTS_STYLE.startswith("Spreek in zwaar Twents-Achterhoeks dialect")
-assert "woordeinden inslikken" in bot.TTS_STYLE and "fonetische spelling" in bot.TTS_STYLE
+assert bot.TTS_STYLE.startswith("Spreek als een 70-jarige norse oude boer")
+assert "slikt woordeinden in" in bot.TTS_STYLE and "fonetische spelling" in bot.TTS_STYLE
 script = open(bot.TTS_SCRIPT).read()
 assert "https://openrouter.ai/api/v1/audio/speech" in script
 assert 'DEFAULT_MODEL = "google/gemini-3.8-flash-tts"' in script
