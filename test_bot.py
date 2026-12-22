@@ -743,6 +743,251 @@ def test_existing_features_and_flow():
     print("  existing-features-and-flow ok")
 
 
+def test_space_directives_and_asks():
+    # --- directive-parsing en strippen ---
+    clean, ds = bot.parse_space_directives(
+        "Kiek 's.\n[[SPACE_ASK: jurysysteem | Waarom krijgt de jury-pagina geen achtergrond?]]\n"
+        "[[SPACE_BOSS: hooi van Wolter]]"
+    )
+    assert "[[" not in clean and clean == "Kiek 's."
+    assert ds[0] == {"kind": "ask", "slug": "jurysysteem",
+                     "text": "Waarom krijgt de jury-pagina geen achtergrond?"}
+    assert ds[1] == {"kind": "boss", "text": "hooi van Wolter"}
+
+    # case-insensitive, spaties rond ':' en '|', meerdere regels, truncatie
+    clean2, ds2 = bot.parse_space_directives("[[ space_ask :  jurysysteem| regel 1\nregel 2 ]]")
+    assert clean2 == ""
+    assert ds2[0]["slug"] == "jurysysteem" and ds2[0]["text"] == "regel 1\nregel 2"
+    _c, ds3 = bot.parse_space_directives("[[SPACE_ASK: discord|" + "x" * 2000 + "]]")
+    assert len(ds3[0]["text"]) == bot.SPACE_ASK_MAX_CHARS == 1500
+    _c, ds4 = bot.parse_space_directives("[[SPACE_BOSS: " + "y" * 900 + "]]")
+    assert len(ds4[0]["text"]) == bot.SPACE_BOSS_MAX_CHARS == 500
+
+    # geen directives: tekst blijft staan
+    assert bot.parse_space_directives("Gewoon antwoord.") == ("Gewoon antwoord.", [])
+    assert bot.parse_space_directives("") == ("", [])
+
+    # --- uitvoering: SPACE_ASK uitgevoerd + eerlijke bevestiging ---
+    calls = []
+
+    def fake_ask(slug, question):
+        calls.append((slug, question))
+        return True
+
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: jurysysteem|waarom geen achtergrond?]]",
+        author_name="Piet", known_spaces={"discord", "jurysysteem"}, ask_fn=fake_ask,
+        boss_fn=lambda t: True,
+    )
+    assert calls == [("jurysysteem", "waarom geen achtergrond?")]
+    assert text == "" and notes == ["Ik hebbe 't an jurysysteem evroagd."]
+
+    # rest van de modeltekst blijft achter de bevestiging staan
+    combined = bot.combine_space_reply("Ik kiek d'r naor.", notes)
+    assert combined.startswith("Ik hebbe 't an jurysysteem evroagd.")
+    assert combined.endswith("Ik kiek d'r naor.")
+    assert bot.combine_space_reply("", []) == ""
+    assert bot.combine_space_reply("Alleen tekst.", []) == "Alleen tekst."
+
+    # mislukking: zegt eerlijk dat het niet lukte
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: jurysysteem|waarom?]]",
+        author_name="Piet", known_spaces={"jurysysteem"}, ask_fn=lambda s, q: False,
+    )
+    assert notes == ["Ik kreeg de vraag an jurysysteem nie weg."] and text == ""
+
+    # onbekende slug: niet uitvoeren, wel strippen, noem beschikbare spaces
+    called = []
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: onbekend|hoi]]",
+        author_name="Piet", known_spaces={"discord", "pi"},
+        ask_fn=lambda s, q: called.append(s) or True,
+    )
+    assert called == [] and text == ""
+    assert "onbekend" in notes[0] and "discord, pi" in notes[0]
+
+    # SPACE_BOSS: alleen owner, altijd strippen
+    boss_calls = []
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_BOSS: hooi]]", author_name="Piet", known_spaces={"discord"},
+        boss_fn=lambda t: boss_calls.append(t) or True,
+    )
+    assert boss_calls == [] and text == ""
+    assert "nie deur-egeven" in notes[0]
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_BOSS: hooi]]", author_name="mjmeijerman", known_spaces={"discord"},
+        boss_fn=lambda t: boss_calls.append(t) or True,
+    )
+    assert boss_calls == ["hooi"]
+    assert notes == ["Ik hebbe 't an de Boss deuregeven."]
+    _t, notes = bot.apply_space_directives(
+        "[[SPACE_BOSS: hooi]]", author_name="mjmeijerman", known_spaces={"discord"},
+        boss_fn=lambda t: False,
+    )
+    assert notes == ["Dat lukte nie."]
+
+    # --- natuurlijke taal vraag-commando's ---
+    for q in (
+        "vraag eens aan discord: hoe gaat het",
+        "vraag es aan discord hoe gaat het",
+        "vraag het eens aan discord: hoe gaat het",
+        "vraag nog een keer aan discord: hoe gaat het",
+        "vraag 's aan discord: hoe gaat het",
+    ):
+        cmd = bot.parse_space_command(q)
+        assert cmd == {"type": "ask", "slug": "discord", "text": "hoe gaat het"}, (q, cmd)
+    assert bot.parse_space_command("vraag discord: hoe gaat het")["slug"] == "discord"
+    assert bot.parse_space_command("vraag het aan discord hoe gaat het")["slug"] == "discord"
+    assert bot.parse_space_command("opdracht aan discord: doe iets") == {
+        "type": "task", "slug": "discord", "text": "doe iets"
+    }
+    assert bot.parse_space_command("vraag nog een keer") is None
+    assert bot.parse_space_command("vraag eens aan de discord boss of hij alles repareert")["slug"] == "de"
+
+    # --- ask-id parsen ---
+    assert bot.parse_ask_id("ask 2026-12-22-984d39 → jurysysteem") == "2026-12-22-984d39"
+    assert bot.parse_ask_id("ask 2026-12-22-984d39 -> jurysysteem") == "2026-12-22-984d39"
+    assert bot.parse_ask_id("geen uitvoer") == ""
+    assert bot.parse_ask_id("") == ""
+
+    # --- pending asks + poller (pure, tmpdir) ---
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        pending = tmpdir / "pending_asks.json"
+        asks_dir = tmpdir / "asks"
+        asks_dir.mkdir()
+        assert bot.load_pending_asks(pending) == {"items": {}}
+        rec = bot.add_pending_ask("2026-12-22-aaa111", "jurysysteem", "waarom?",
+                                  channel_id=555, message_id=999, now=1000.0, path=pending)
+        assert rec["id"] == "2026-12-22-aaa111" and rec["slug"] == "jurysysteem"
+        assert rec["question"] == "waarom?" and rec["channel"] == 555
+        assert rec["message"] == 999 and rec["created"] == 1000.0
+        assert rec["delivered"] is False
+        assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+        assert not list(tmpdir.glob("*.tmp*"))
+        assert bot.load_pending_asks(pending)["items"]["2026-12-22-aaa111"]["slug"] == "jurysysteem"
+
+        # open ask: niets te leveren
+        (asks_dir / "2026-12-22-aaa111.json").write_text(json.dumps({
+            "id": "2026-12-22-aaa111", "from": "discord", "to": "jurysysteem",
+            "question": "waarom?", "status": "open", "replies": [],
+        }), encoding="utf-8")
+        assert bot.collect_ask_answers(pending, asks_dir) == []
+
+        # answered ask: bericht + reply-op-id + delivered markeren
+        (asks_dir / "2026-12-22-aaa111.json").write_text(json.dumps({
+            "id": "2026-12-22-aaa111", "from": "discord", "to": "jurysysteem",
+            "question": "waarom?", "status": "answered",
+            "replies": [{"ts": "2026-12-22T18:00:00Z", "reply": "Omdat de CSS ontbreekt."}],
+        }), encoding="utf-8")
+        answers = bot.collect_ask_answers(pending, asks_dir)
+        assert len(answers) == 1
+        ans = answers[0]
+        assert ans["channel"] == 555 and ans["reply_to"] == 999
+        assert ans["ask_id"] == "2026-12-22-aaa111"
+        assert ans["text"] == "Antwoord van jurysysteem: Omdat de CSS ontbreekt."
+        assert bot.mark_pending_ask_delivered("2026-12-22-aaa111", pending) is True
+        assert bot.load_pending_asks(pending)["items"]["2026-12-22-aaa111"]["delivered"] is True
+        assert bot.collect_ask_answers(pending, asks_dir) == []
+        assert bot.mark_pending_ask_delivered("onbekend", pending) is False
+
+        # fout bij versturen: niet delivered, later opnieuw
+        pending2 = tmpdir / "pending2.json"
+        bot.add_pending_ask("2026-12-22-bbb222", "jurysysteem", "nog een?",
+                            channel_id=555, message_id=1000, path=pending2)
+        (asks_dir / "2026-12-22-bbb222.json").write_text(json.dumps({
+            "id": "2026-12-22-bbb222", "status": "answered",
+            "replies": [{"reply": "Ja hoor."}],
+        }), encoding="utf-8")
+
+        async def fail_send(channel, reply_to, text):
+            raise RuntimeError("kanaal weg")
+
+        assert asyncio.run(bot.deliver_ask_answers(
+            fail_send, pending_path=pending2, asks_dir=asks_dir)) == []
+        assert bot.load_pending_asks(pending2)["items"]["2026-12-22-bbb222"]["delivered"] is False
+
+        sent = []
+
+        async def ok_send(channel, reply_to, text):
+            sent.append((channel, reply_to, text))
+
+        assert asyncio.run(bot.deliver_ask_answers(
+            ok_send, pending_path=pending2, asks_dir=asks_dir)) == ["2026-12-22-bbb222"]
+        assert sent == [(555, 1000, "Antwoord van jurysysteem: Ja hoor.")]
+        assert bot.load_pending_asks(pending2)["items"]["2026-12-22-bbb222"]["delivered"] is True
+        # tweede poll levert niets meer op
+        assert asyncio.run(bot.deliver_ask_answers(
+            ok_send, pending_path=pending2, asks_dir=asks_dir)) == []
+
+        # ontbrekend ask-bestand: niet crashen
+        pending3 = tmpdir / "pending3.json"
+        bot.add_pending_ask("2026-12-22-ccc333", "jurysysteem", "?",
+                            channel_id=1, message_id=2, path=pending3)
+        assert bot.collect_ask_answers(pending3, asks_dir) == []
+
+        # corrupt bestand -> leeg, geen crash
+        bad = tmpdir / "bad.json"
+        bad.write_text("{niet json", encoding="utf-8")
+        assert bot.load_pending_asks(bad) == {"items": {}}
+
+    # --- flow: directive uit de modeltekst wordt uitgevoerd en gestript ---
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        old_pending_asks = bot.PENDING_ASKS_FILE
+        old_ask_with_id = bot.ask_space_with_id
+        old_ask = bot.ask_space
+        bot.PENDING_ASKS_FILE = tmpdir / "pending_asks.json"
+        asked = []
+
+        def fake_ask_with_id(slug, question):
+            asked.append((slug, question))
+            return True, f"ask 2026-12-22-flow01 → {slug}", "2026-12-22-flow01"
+
+        bot.ask_space_with_id = fake_ask_with_id
+        try:
+            built, hist, captured = _flow_setup(tmpdir)
+            bot.list_spaces_cached = lambda *a, **k: {"discord", "jurysysteem"}
+            bot.list_spaces = lambda: {"discord", "jurysysteem"}
+            bot.deepseek_chat = lambda messages, **k: (
+                captured.append(messages)
+                or "[[SPACE_ASK: jurysysteem|waarom krijgt de jury-pagina geen achtergrond?]]"
+            )
+            on_message = built.events["on_message"]
+            ch = _Channel(555)
+            bot_user = types.SimpleNamespace(id=111, bot=True)
+            m = _Msg(4001, _Author(456, "Piet"), "leg 's uit <@111>",
+                     mentions=[bot_user], channel=ch)
+            asyncio.run(on_message(m))
+            assert asked == [("jurysysteem", "waarom krijgt de jury-pagina geen achtergrond?")], asked
+            assert ch.sent and "[[" not in (ch.sent[0][0] or "")
+            assert "Ik hebbe 't an jurysysteem evroagd." in ch.sent[0][0]
+            sys_prompt = captured[-1][0]["content"]
+            assert "SPACE_ASK" in sys_prompt and "SPACE_BOSS" in sys_prompt
+            assert "Verzin nooit antwoorden" in sys_prompt
+            data = bot.load_pending_asks(tmpdir / "pending_asks.json")
+            rec = data["items"]["2026-12-22-flow01"]
+            assert rec["slug"] == "jurysysteem" and rec["channel"] == 555
+            assert rec["message"] == 4001 and rec["delivered"] is False
+
+            # achtergrond-poller start na on_ready en stopt netjes
+            async def poller_check():
+                built_p, _hp = bot.build_bot()
+                await built_p.events["on_ready"]()
+                task = built_p.ask_poll_task.get("task")
+                assert task is not None and not task.done()
+                await built_p.ask_poll_stop()
+                assert built_p.ask_poll_task.get("task") is None
+                return True
+
+            assert asyncio.run(poller_check()) is True
+        finally:
+            bot.PENDING_ASKS_FILE = old_pending_asks
+            bot.ask_space_with_id = old_ask_with_id
+            bot.ask_space = old_ask
+    print("  space-directives-and-asks ok")
+
+
 def main():
     tests = [
         test_mention_filtering,
@@ -751,6 +996,7 @@ def main():
         test_payload_and_voice,
         test_state_persistence,
         test_existing_features_and_flow,
+        test_space_directives_and_asks,
     ]
     for test in tests:
         test()

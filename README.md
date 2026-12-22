@@ -59,7 +59,7 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
 - **Ongeldige space-slug valt terug op chat**: `filter_space_command` behandelt `vraag ...` /
   `opdracht aan ...` alleen als commando als de slug in `list_spaces()` bestaat; anders gaat de
   tekst als gewone chat naar het model in plaats van `Die space ken ik nie: '...'`.
-- **Pi-harness koppeling**: vragen en goedgekeurde opdrachten naar andere spaces via `space ask`, Boss-meldingen via `space_boss_send`.
+- **Pi-harness koppeling**: vragen en goedgekeurde opdrachten naar andere spaces via `space ask`, Boss-meldingen via `space_boss_send`. Space-directives `[[SPACE_ASK: <slug>|<vraag>]]` en `[[SPACE_BOSS: <tekst>]]` worden server-side uitgevoerd en altijd uit de tekst gestript; antwoorden van andere spaces komen automatisch terug in het kanaal via `pending_asks.json` + de ask-poller. Zie `## Pi-harness koppeling`.
 - **Kostenrem**: OpenRouter `usage.cost` en DeepSeek-tokenkosten (configureerbare prijzen per 1M, default 0.22/0.66 euro) worden per dag bijgehouden in `~/.cache/wolter/cost.json`; boven 5 euro per dag volgt een korte weigering.
 - **Dagelijkse grap**: `python bot.py --daily-joke` start de Discord-client, zoekt het kanaal uit `JOKE_CHANNEL_IDS` (komma-gescheiden, default `1584914643279675392` = #wolter), vraagt DeepSeek om precies één droge grap (1-3 zinnen, Nederlands/Achterhoeks, geen uitleg, geen media-directives), plaatst die en sluit af met exit 0. Fouten (incl. `CostLimitError`) gaan naar stderr met exit 1, zonder bericht in het kanaal.
 - Wijzigingen aan code/config/bestanden alleen als `mjmeijerman` erom vraagt; andere
@@ -71,6 +71,32 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
   `/home/mark/.pi/bin/space list --json` en voert `/home/mark/.pi/bin/space ask <slug> "<vraag>"` uit
   met `PI_SPACE_SLUG=discord` en cwd `/home/mark/projects/discord`. Bestaat de slug niet, dan is het
   geen commando: Wolter valt terug op gewone chat.
+- Vulwoorden tussen `vraag` en de slug mogen ook (`parse_space_command`): `vraag eens aan <slug>: ...`,
+  `vraag es aan <slug> ...`, `vraag het eens aan <slug> ...`, `vraag nog een keer aan <slug>: ...`,
+  `vraag 's aan <slug>: ...`. `vraag nog een keer` zonder slug blijft gewone chat.
+- **Space-directives (server-side, altijd gestript)**: het model vraagt een andere space om iets met
+  `[[SPACE_ASK: <slug>|<vraag>]]` (spaties rond `:` en `|` mogen, case-insensitive, vraag mag meerdere
+  regels, max 1500 tekens) en de Boss van discord met `[[SPACE_BOSS: <tekst>]]` (max 500 tekens).
+  `parse_space_directives` stript ze uit het antwoord (tekstpad én mediapad); `apply_space_directives`
+  voert `SPACE_ASK` uit via de vaste `space ask`-route (alleen bestaande slugs uit `list_spaces_cached()`)
+  en `SPACE_BOSS` alleen als de auteur `mjmeijerman` is (`author_is_owner`, via `notify_boss`).
+  Eerlijke bevestiging voorop (`Ik hebbe 't an <slug> evroagd.` / `Ik kreeg de vraag an <slug> nie weg.`
+  / `Ik hebbe 't an de Boss deuregeven.` / `Dat lukte nie.`), de rest van de modeltekst blijft erachter
+  staan; onbekende slug meldt de bekende spaces, een niet-owner `SPACE_BOSS` wordt gestript en niet
+  uitgevoerd. `SPACE_DIRECTIVE_POLICY` in de system-prompt (beide paden) verbiedt het claimen van een
+  actie zonder directive, het verzinnen van antwoorden en nep-`@Wolter ...`-regels.
+- **Antwoord terug naar het kanaal**: de uitvoer van `space ask` is `ask <id> → <slug>`; `parse_ask_id`
+  haalt het id eruit, `ask_space_with_id` geeft `(ok, out, ask_id)` en `ask_space` blijft `(ok, out)`.
+  Elke uitgevoerde ask wordt bewaard in `~/.local/state/wolter/pending_asks.json`
+  (`WOLTER_PENDING_ASKS_FILE`, atomair geschreven, mode 600) met id, slug, vraag, kanaal-id,
+  bericht-id, tijdstip en `delivered: false`. Een achtergrondtaak in de bot (start na `on_ready`,
+  stopt bij `close`/annulering) leest elke `WOLTER_ASK_POLL_INTERVAL` seconden (default 10) de
+  ask-bestanden in `~/.pi/state/spaces/discord/asks/<id>.json` (`WOLTER_ASKS_DIR` om te overschrijven)
+  en stuurt bij `status == "answered"` met niet-lege `replies[0].reply` een reply op het originele
+  bericht: `Antwoord van <slug>: <reply>` (bestaande reply-kwargs/nonce, geen pings) en zet
+  `delivered: true`. Bij een verzendfout: gesanitiseerd loggen en niet als delivered markeren.
+  De pure kern is `collect_ask_answers()` (leest pending-asks + asks-dir, geeft berichten terug) +
+  `mark_pending_ask_delivered()`; `deliver_ask_answers(send_fn)` stuurt ze en markeert.
 - `@Wolter opdracht aan <slug>: <tekst>`: van mjmeijerman direct uitgevoerd via dezelfde `space ask`-route;
   van anderen een pending opdracht in `~/.cache/wolter/pending.json`, met kanaalbericht om akkoord:
   `Opdracht #<id> van <aanvrager> aan <slug>: <tekst> — mjmeijerman, akkoord? Zeg: @Wolter akkoord <id> of @Wolter afkeuren <id>`.
@@ -78,6 +104,8 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
 - Weigeringen en akkoord/afkeur sturen een korte regel naar de Boss-tab van space `discord` via
   `space-lib.sh` `space_boss_send discord '<tekst>'` (faalt zacht).
 - Veiligheid: geen vrije shell op Discord-tekst; alleen vaste `space ask` met gevalideerde slug.
+- Env-vars: `WOLTER_PENDING_ASKS_FILE`, `WOLTER_ASKS_DIR`, `WOLTER_ASK_POLL_INTERVAL`,
+  `WOLTER_PENDING_FILE`, `WOLTER_SPACE_BIN`, `SPACES_CACHE_TTL`.
 
 ## Installatie
 
@@ -465,6 +493,26 @@ assert c is not None and c["slug"] == "de"
 assert bot.filter_space_command(c, {"discord", "pi"}) is None
 ok = bot.parse_space_command("vraag discord: hoe gaat het")
 assert bot.filter_space_command(ok, {"discord", "pi"}) == ok
+for q in ("vraag eens aan discord: hoe gaat het", "vraag es aan discord hoe gaat het",
+          "vraag het eens aan discord: hoe gaat het", "vraag nog een keer aan discord: hoe gaat het",
+          "vraag 's aan discord: hoe gaat het"):
+    assert bot.parse_space_command(q) == {"type": "ask", "slug": "discord", "text": "hoe gaat het"}, q
+assert bot.parse_space_command("vraag nog een keer") is None
+clean, ds = bot.parse_space_directives("Kiek.\n[[SPACE_ASK: discord|hoe gaat het]]")
+assert ds == [{"kind": "ask", "slug": "discord", "text": "hoe gaat het"}] and "[[" not in clean
+clean2, notes = bot.apply_space_directives(
+    "[[SPACE_ASK: jurysysteem|waarom?]]", author_name="Piet", known_spaces={"discord"},
+    ask_fn=lambda s, q: True)
+assert clean2 == "" and "ken ik nie" in notes[0]
+clean3, notes3 = bot.apply_space_directives(
+    "[[SPACE_BOSS: hooi]]", author_name="Piet", known_spaces={"discord"},
+    boss_fn=lambda t: True)
+assert clean3 == "" and notes3 == ["Ik hebbe dat nie deur-egeven."]
+clean4, notes4 = bot.apply_space_directives(
+    "[[SPACE_BOSS: hooi]]", author_name="mjmeijerman", known_spaces={"discord"},
+    boss_fn=lambda t: True)
+assert notes4 == ["Ik hebbe 't an de Boss deuregeven."]
+assert bot.parse_ask_id("ask 2026-12-22-984d39 → jurysysteem") == "2026-12-22-984d39"
 d = bot.parse_space_command("akkoord 3")
 assert bot.filter_space_command(d, set()) == d
 assert bot.filter_space_command(None, set()) is None
