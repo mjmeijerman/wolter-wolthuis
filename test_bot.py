@@ -10,6 +10,7 @@ import base64
 import inspect
 import json
 import os
+import shutil
 import stat
 import struct
 import sys
@@ -988,6 +989,231 @@ def test_space_directives_and_asks():
     print("  space-directives-and-asks ok")
 
 
+def test_space_answer_and_open_asks():
+    # --- _space_env: hc/node-mappen vooraan in PATH, bestaand en zonder duplicaten ---
+    env = bot._space_env({"PATH": "/nonexistent-dir"})
+    parts = env["PATH"].split(os.pathsep)
+    assert parts[-1] == "/nonexistent-dir"
+    assert str(Path.home() / ".local/bin") in parts
+    assert parts.index(str(Path.home() / ".local/bin")) == 0
+    assert len(parts) == len(set(parts))
+    for cand in bot._SPACE_PATH_CANDIDATES:
+        assert (cand in parts) == os.path.isdir(cand), cand
+    assert shutil.which("hc", path=env["PATH"]) is not None
+    assert shutil.which("node", path=env["PATH"]) is not None
+    env2 = bot._space_env({"PATH": "/usr/bin" + os.pathsep + "/bin"})
+    parts2 = env2["PATH"].split(os.pathsep)
+    assert parts2[-2:] == ["/usr/bin", "/bin"]
+    assert parts2.count("/usr/bin") == 1
+    # bestaande omgeving wordt niet gemuteerd
+    base = {"PATH": "/bin"}
+    bot._space_env(base)
+    assert base == {"PATH": "/bin"}
+
+    # --- answer_space: juiste args, env, cwd en timeout; ongeldige invoer geweigerd ---
+    calls = []
+
+    class _OkProc:
+        returncode = 0
+        stdout = "answer 2026-12-23-2ffc62 → jurysysteem\n"
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return _OkProc()
+
+    with mock.patch.object(bot.subprocess, "run", side_effect=fake_run):
+        ok, out = bot.answer_space("2026-12-23-2ffc62", "  e-mailadres is goed  ")
+    assert ok is True and "answer" in out
+    cmd, kw = calls[0]
+    assert cmd == [bot.SPACE_BIN, "answer", "2026-12-23-2ffc62", "e-mailadres is goed"]
+    assert kw["cwd"] == bot.PROJECT_DIR and kw["timeout"] == 60
+    assert kw["env"]["PI_SPACE_SLUG"] == "discord"
+    assert str(Path.home() / ".local/bin") in kw["env"]["PATH"]
+    assert "shell" not in kw
+
+    with mock.patch.object(bot.subprocess, "run", side_effect=fake_run):
+        ok, _out = bot.answer_space("2026-12-23-2ffc62", "x" * 2000)
+    assert ok is True and len(calls[1][0][3]) == bot.SPACE_ANSWER_MAX_CHARS == 1500
+
+    with mock.patch.object(bot.subprocess, "run", side_effect=AssertionError("geen subprocess")):
+        assert bot.answer_space("../etc", "ja")[0] is False
+        assert bot.answer_space("", "ja")[0] is False
+        assert bot.answer_space("Ask-ID!", "ja")[0] is False
+        assert bot.answer_space("2026-12-23-2ffc62", "   ")[0] is False
+        assert bot.answer_space("2026-12-23-2ffc62", "")[0] is False
+
+    class _FailProc:
+        returncode = 1
+        stdout = ""
+        stderr = "no such ask\\n"
+
+    with mock.patch.object(bot.subprocess, "run", return_value=_FailProc()):
+        ok, out = bot.answer_space("2026-12-23-2ffc62", "ja")
+    assert ok is False and "no such ask" in out
+    with mock.patch.object(bot.subprocess, "run", side_effect=OSError("weg")):
+        assert bot.answer_space("2026-12-23-2ffc62", "ja")[0] is False
+
+    # --- SPACE_ANSWER-directive: parsen, strippen, owner-check, bevestiging ---
+    clean, ds = bot.parse_space_directives(
+        "Kiek 's.\n[[SPACE_ANSWER: 2026-12-23-2ffc62 | e-mailadres is goed\nen de melding moet terug]]"
+    )
+    assert clean == "Kiek 's." and "[[" not in clean
+    assert ds == [{"kind": "answer", "id": "2026-12-23-2ffc62",
+                   "text": "e-mailadres is goed\nen de melding moet terug"}]
+    clean2, ds2 = bot.parse_space_directives("[[ space_answer :  2026-12-23-2ffc62| ja ]]")
+    assert clean2 == "" and ds2[0] == {"kind": "answer", "id": "2026-12-23-2ffc62", "text": "ja"}
+    _c, ds3 = bot.parse_space_directives("[[SPACE_ANSWER: 2026-12-23-2ffc62|" + "x" * 2000 + "]]")
+    assert len(ds3[0]["text"]) == bot.SPACE_ANSWER_MAX_CHARS == 1500
+
+    answered = []
+
+    def fake_answer(ask_id, reply):
+        answered.append((ask_id, reply))
+        return True, "ok"
+
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_ANSWER: 2026-12-23-2ffc62|ja, e-mailadres mag blijven]]",
+        author_name="mjmeijerman", known_spaces={"discord"}, answer_fn=fake_answer,
+    )
+    assert answered == [("2026-12-23-2ffc62", "ja, e-mailadres mag blijven")]
+    assert text == "" and notes == ["Ik hebbe 't antwoord an de space deur-egeven."]
+
+    # niet-owner: niet uitvoeren, wel strippen, neutraal antwoorden
+    other = []
+    text, notes = bot.apply_space_directives(
+        "Kiek. [[SPACE_ANSWER: 2026-12-23-2ffc62|stiekem]]",
+        author_name="Piet", known_spaces={"discord"},
+        answer_fn=lambda i, r: other.append((i, r)) or (True, "ok"),
+    )
+    assert other == [] and text == "Kiek." and "[[" not in text
+    assert notes == ["Ik hebbe dat antwoord nie deur-egeven."]
+
+    # falen: niet liegen
+    _t, notes = bot.apply_space_directives(
+        "[[SPACE_ANSWER: 2026-12-23-2ffc62|ja]]",
+        author_name="mjmeijerman", known_spaces={"discord"},
+        answer_fn=lambda i, r: (False, "space answer mislukt"),
+    )
+    assert notes == ["Ik kreeg 't antwoord nie weg."]
+    assert bot.combine_space_reply("Kiek 's.", notes).startswith("Ik kreeg 't antwoord nie weg.")
+
+    # ontbrekend antwoord of id: niet uitvoeren, wel strippen
+    called_ans = []
+    for bad in ("[[SPACE_ANSWER: 2026-12-23-2ffc62|]]", "[[SPACE_ANSWER: |ja]]"):
+        _t, notes = bot.apply_space_directives(
+            bad, author_name="mjmeijerman", known_spaces={"discord"},
+            answer_fn=lambda i, r: called_ans.append((i, r)) or True,
+        )
+        assert called_ans == [] and notes == ["Ik kreeg 't antwoord nie weg."]
+
+    # --- open_incoming_asks: alleen open naar discord, nieuwste eerst, faalt zacht ---
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def _mk(space, rec):
+            d = root / space / "asks"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{rec['id']}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+        _mk("jurysysteem", {"id": "2026-12-23-aaa111", "ts": "2026-12-23T09:00:00Z",
+                            "from": "jurysysteem", "to": "discord",
+                            "question": "Oude open vraag?", "status": "open"})
+        _mk("jurysysteem", {"id": "2026-12-23-bbb222", "ts": "2026-12-23T11:25:15Z",
+                            "from": "jurysysteem", "to": "discord",
+                            "question": "Nieuwe open vraag?", "status": "open"})
+        _mk("jurysysteem", {"id": "2026-12-23-ccc333", "ts": "2026-12-23T12:00:00Z",
+                            "from": "jurysysteem", "to": "discord",
+                            "question": "Al beantwoord?", "status": "answered"})
+        _mk("pi", {"id": "2026-12-23-ddd444", "ts": "2026-12-23T13:00:00Z",
+                   "from": "pi", "to": "pi",
+                   "question": "Niet aan discord?", "status": "open"})
+        _mk("anders", {"id": "2026-12-23-eee555", "ts": "2026-12-23T14:00:00Z",
+                       "from": "anders", "to": "jurysysteem",
+                       "question": "Niet aan discord?", "status": "open"})
+        corrupt = root / "stuk" / "asks"
+        corrupt.mkdir(parents=True)
+        (corrupt / "kapot.json").write_text("{niet json", encoding="utf-8")
+        (corrupt / "lijst.json").write_text("[1, 2, 3]", encoding="utf-8")
+
+        rows = bot.open_incoming_asks(root)
+        assert [r["id"] for r in rows] == ["2026-12-23-bbb222", "2026-12-23-aaa111"], rows
+        assert rows[0] == {"id": "2026-12-23-bbb222", "from": "jurysysteem",
+                           "question": "Nieuwe open vraag?", "ts": "2026-12-23T11:25:15Z"}
+        assert bot.open_incoming_asks(root, limit=1) == rows[:1]
+        assert bot.open_incoming_asks(root / "bestaat-niet") == []
+        with mock.patch.dict(os.environ, {"WOLTER_SPACES_DIR": str(root)}):
+            assert [r["id"] for r in bot.open_incoming_asks()] == [
+                "2026-12-23-bbb222", "2026-12-23-aaa111"]
+
+        ctx = bot.build_context_block(spaces={"discord", "jurysysteem"},
+                                      members_text="mjmeijerman (<@1>)", open_asks=rows)
+        assert "## Openstaande vragen aan discord" in ctx
+        assert "- ask 2026-12-23-bbb222 van jurysysteem: Nieuwe open vraag?" in ctx
+        assert "Al beantwoord?" not in ctx
+        assert bot.format_open_asks([]) == ""
+        ctx_long = bot.format_open_asks([{"id": "2026-12-23-zzz999", "from": "pi",
+                                          "question": "v" * 900, "ts": "2026-12-23T00:00:00Z"}])
+        assert "v" * 500 in ctx_long and "v" * 501 not in ctx_long
+        many = [{"id": f"2026-12-23-{i:06d}", "from": "pi", "question": "vraag " + "q" * 400,
+                 "ts": "2026-12-23T00:00:00Z"} for i in range(10)]
+        assert 0 < len(bot.format_open_asks(many)) <= bot.SPACE_OPEN_ASKS_MAX_CHARS
+
+        # --- flow: SPACE_ANSWER van owner, en open asks staan in de system-prompt ---
+        ask_dir = root / "spaces" / "jurysysteem" / "asks"
+        ask_dir.mkdir(parents=True, exist_ok=True)
+        (ask_dir / "2026-12-23-2ffc62.json").write_text(json.dumps({
+            "id": "2026-12-23-2ffc62", "ts": "2026-12-23T11:25:15Z",
+            "from": "jurysysteem", "to": "discord",
+            "question": "Mag het e-mailadres blijven?", "status": "open",
+        }), encoding="utf-8")
+        old_pending_asks = bot.PENDING_ASKS_FILE
+        old_answer = bot.answer_space
+        old_spaces_list = bot.list_spaces
+        old_spaces_cached = bot.list_spaces_cached
+        old_deepseek = bot.deepseek_chat
+        old_env = os.environ.get("WOLTER_SPACES_DIR")
+        bot.PENDING_ASKS_FILE = root / "pending_asks.json"
+        flow_answers = []
+        bot.answer_space = lambda ask_id, reply: (
+            flow_answers.append((ask_id, reply)) or (True, "answer ok")
+        )
+        os.environ["WOLTER_SPACES_DIR"] = str(root / "spaces")
+        try:
+            built, _hist, captured = _flow_setup(root)
+            bot.list_spaces_cached = lambda *a, **k: {"discord", "jurysysteem"}
+            bot.list_spaces = lambda: {"discord", "jurysysteem"}
+            bot.deepseek_chat = lambda messages, **k: (
+                captured.append(messages)
+                or "[[SPACE_ANSWER: 2026-12-23-2ffc62|e-mailadres mag blijven]]"
+            )
+            on_message = built.events["on_message"]
+            ch = _Channel(555)
+            bot_user = types.SimpleNamespace(id=111, bot=True)
+            m = _Msg(4101, _Author(457, "mjmeijerman"),
+                     "antwoord: e-mailadres mag blijven <@111>",
+                     mentions=[bot_user], channel=ch)
+            asyncio.run(on_message(m))
+            assert flow_answers == [("2026-12-23-2ffc62", "e-mailadres mag blijven")], flow_answers
+            assert ch.sent and "[[" not in ch.sent[0][0]
+            assert "antwoord an de space deur-egeven" in ch.sent[0][0]
+            sys_prompt = captured[-1][0]["content"]
+            assert "SPACE_ANSWER" in sys_prompt
+            assert "## Openstaande vragen aan discord" in sys_prompt
+            assert "- ask 2026-12-23-2ffc62 van jurysysteem: Mag het e-mailadres blijven?" in sys_prompt
+        finally:
+            bot.PENDING_ASKS_FILE = old_pending_asks
+            bot.answer_space = old_answer
+            bot.list_spaces = old_spaces_list
+            bot.list_spaces_cached = old_spaces_cached
+            bot.deepseek_chat = old_deepseek
+            if old_env is None:
+                os.environ.pop("WOLTER_SPACES_DIR", None)
+            else:
+                os.environ["WOLTER_SPACES_DIR"] = old_env
+    print("  space-answer-and-open-asks ok")
+
+
 def main():
     tests = [
         test_mention_filtering,
@@ -997,6 +1223,7 @@ def main():
         test_state_persistence,
         test_existing_features_and_flow,
         test_space_directives_and_asks,
+        test_space_answer_and_open_asks,
     ]
     for test in tests:
         test()

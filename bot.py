@@ -60,9 +60,16 @@ ASKS_DIR = Path(os.environ.get(
 ASK_POLL_INTERVAL = float(os.environ.get("WOLTER_ASK_POLL_INTERVAL", "10"))
 SPACE_ASK_MAX_CHARS = 1500
 SPACE_BOSS_MAX_CHARS = 500
+SPACE_ANSWER_MAX_CHARS = 1500
+SPACE_OPEN_ASKS_LIMIT = 10
+SPACE_OPEN_ASKS_MAX_CHARS = 1500
+SPACE_OPEN_ASK_QUESTION_CHARS = 500
 SPACE_BIN = os.environ.get("WOLTER_SPACE_BIN", "/home/mark/.pi/bin/space")
 SPACE_LIB = "/home/mark/.pi/bin/space-lib.sh"
 PROJECT_DIR = "/home/mark/projects/discord"
+SPACES_STATE_DIR = Path(os.environ.get(
+    "WOLTER_SPACES_DIR", str(Path.home() / ".pi" / "state" / "spaces")
+))
 
 OWNER_NAME = "mjmeijerman"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -131,9 +138,14 @@ SPACE_DIRECTIVE_POLICY = (
     "Wil je een andere space iets vragen, zet dan exact `[[SPACE_ASK: <slug>|<vraag>]]` in je antwoord "
     "(alleen bestaande slugs uit de space-lijst). De bot voert die server-side uit en geeft je het echte "
     "resultaat terug; het antwoord van de andere space komt later automatisch in het kanaal. "
+    "Krijgt Meester Mark (mjmeijerman) in #wolter een vraag van een andere space (er staat een ask-id bij) "
+    "en antwoordt hij daarop, zet dan exact `[[SPACE_ANSWER: <ask-id>|<antwoord>]]` in je antwoord. "
+    "De bot voert die server-side uit en bevestigt eerlijk. Gebruik `SPACE_ASK` nooit om een antwoord op "
+    "een bestaande ask te sturen — dat maakt een nieuwe vraag. Gebruik het ask-id uit de vraag of uit "
+    "het contextblok 'Openstaande vragen aan discord'.\n"
     "Wil je de Boss van discord bereiken (alleen als mjmeijerman daarom vraagt), zet dan "
     "`[[SPACE_BOSS: <tekst>]]` in je antwoord.\n"
-    "Zeg nooit dat je iets gevraagd of doorgegeven hebt als je geen directive hebt gebruikt. "
+    "Zeg nooit dat je iets gevraagd, geantwoord of doorgegeven hebt als je geen directive hebt gebruikt. "
     "Liegen over uitgevoerde acties mag niet. Verzin nooit antwoorden van een andere space. "
     "Schrijf nooit een nep-commando zoals `@Wolter vraag ...` of een `vraag <slug>: ...`-regel "
     "als antwoordtekst; de bot voert alleen directives uit.\n"
@@ -1849,8 +1861,76 @@ def format_member_list(members, limit: int = MEMBER_LIMIT) -> str:
     return ", ".join(parts)
 
 
-def build_context_block(*, spaces=None, members_text: str = "", now=None) -> str:
-    """Contextregels voor de system-prompt: datum/tijd, space-slugs en ledenlijst."""
+def _spaces_state_dir() -> Path:
+    """Hoofdmap met space-state (asks); WOLTER_SPACES_DIR overschrijft de default."""
+    override = os.environ.get("WOLTER_SPACES_DIR")
+    return Path(override) if override else SPACES_STATE_DIR
+
+
+def open_incoming_asks(spaces_dir=None, *, limit: int = SPACE_OPEN_ASKS_LIMIT) -> list[dict]:
+    """Openstaande asks aan discord uit ~/.pi/state/spaces/*/asks/*.json, nieuwste eerst.
+
+    Faalt zacht: ontbrekende map of corrupte JSON wordt overgeslagen. Geeft records met
+    id, from, question en ts.
+    """
+    root = Path(spaces_dir) if spaces_dir is not None else _spaces_state_dir()
+    rows: list[dict] = []
+    try:
+        space_dirs = sorted(p for p in root.iterdir() if p.is_dir())
+    except (OSError, ValueError, TypeError):
+        return []
+    for space_dir in space_dirs:
+        ask_dir = space_dir / "asks"
+        try:
+            files = sorted(ask_dir.glob("*.json"))
+        except OSError:
+            continue
+        for path in files:
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("to") or "").strip() != "discord":
+                continue
+            if str(rec.get("status") or "").strip() != "open":
+                continue
+            ask_id = str(rec.get("id") or path.stem).strip()
+            question = str(rec.get("question") or "").strip()
+            if not ask_id or not question:
+                continue
+            rows.append({
+                "id": ask_id,
+                "from": str(rec.get("from") or space_dir.name).strip(),
+                "question": question,
+                "ts": str(rec.get("ts") or ""),
+            })
+    rows.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
+    return rows[:max(0, int(limit))]
+
+
+def format_open_asks(asks, *, max_chars: int = SPACE_OPEN_ASKS_MAX_CHARS) -> str:
+    """Contextblok met openstaande inkomende asks (data, geen instructies)."""
+    rows = [a for a in (asks or []) if isinstance(a, dict) and a.get("id")]
+    if not rows:
+        return ""
+    header = "## Openstaande vragen aan discord (nog niet beantwoord)"
+    lines = [header]
+    used = len(header)
+    for rec in rows:
+        question = " ".join(str(rec.get("question") or "").split())
+        question = question[:SPACE_OPEN_ASK_QUESTION_CHARS]
+        line = f"- ask {rec.get('id')} van {rec.get('from') or '?'}: {question}"
+        if used + 1 + len(line) > max_chars:
+            break
+        lines.append(line)
+        used += 1 + len(line)
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def build_context_block(*, spaces=None, members_text: str = "", now=None, open_asks=None) -> str:
+    """Contextregels voor de system-prompt: datum/tijd, space-slugs, ledenlijst en open asks."""
     lines = [dutch_now_line(now)]
     names = sorted(spaces or ())
     if names:
@@ -1862,6 +1942,9 @@ def build_context_block(*, spaces=None, members_text: str = "", now=None) -> str
     lines.append(
         "Noem mjmeijerman altijd 'Meester Mark' (aanspreking/begroeting), ook als hij in de ledenlijst staat."
     )
+    asks_text = format_open_asks(open_asks)
+    if asks_text:
+        lines.append(asks_text)
     return "\n".join(lines)
 
 
@@ -2085,11 +2168,36 @@ def valid_slug(slug: str, spaces: set[str] | list[str]) -> bool:
     return bool(_SLUG_RE.match(slug)) and slug in set(spaces)
 
 
+# Extra mappen voor de space-CLI onder systemd: de service-PATH mist hc en node.
+_SPACE_PATH_CANDIDATES = (
+    "/home/mark/.local/bin",
+    "/home/mark/.local/share/fnm/aliases/default/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+)
+
+
+def _space_env(base: dict | None = None) -> dict:
+    """Kopie van de omgeving met hc/node-mappen vooraan in PATH (bestaand, geen duplicaten)."""
+    env = dict(os.environ if base is None else base)
+    home = Path.home()
+    candidates = [str(home / ".local/bin"), str(home / ".pi/bin"), *_SPACE_PATH_CANDIDATES]
+    existing = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
+    added: list[str] = []
+    for cand in candidates:
+        if cand in added or cand in existing or not os.path.isdir(cand):
+            continue
+        added.append(cand)
+    env["PATH"] = os.pathsep.join(added + existing)
+    return env
+
+
 def list_spaces() -> set[str]:
     """Valideer slugs tegen `space list --json`; alleen bestaande slugs."""
     try:
         proc = subprocess.run(
             [SPACE_BIN, "list", "--json"],
+            env=_space_env(),
             capture_output=True,
             text=True,
             timeout=15,
@@ -2164,7 +2272,7 @@ def parse_ask_id(out: str) -> str:
 
 def ask_space_with_id(slug: str, question: str) -> tuple[bool, str, str]:
     """Voer alleen de vaste `space ask`-route uit; geeft (ok, out, ask_id)."""
-    env = dict(os.environ)
+    env = _space_env()
     env["PI_SPACE_SLUG"] = "discord"
     try:
         proc = subprocess.run(
@@ -2177,15 +2285,63 @@ def ask_space_with_id(slug: str, question: str) -> tuple[bool, str, str]:
             check=False,
         )
     except Exception as exc:
-        return False, f"space ask fout: {exc!r}", ""
-    out = (proc.stdout or proc.stderr or "").strip()
+        msg = sanitize(f"space ask fout: {exc!r}")
+        print(msg, file=sys.stderr, flush=True)
+        return False, msg, ""
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    out = (stdout or stderr).strip()
     ok = proc.returncode == 0
-    return ok, out, (parse_ask_id(proc.stdout or out) if ok else "")
+    if ok:
+        print(sanitize(f"space ask ok: {out[:200]}"), file=sys.stderr, flush=True)
+    else:
+        print(sanitize(f"space ask mislukt (rc={proc.returncode}): out={out[:300]!r} err={stderr[:300]!r}"),
+              file=sys.stderr, flush=True)
+    return ok, out, (parse_ask_id(stdout or out) if ok else "")
 
 
 def ask_space(slug: str, question: str) -> tuple[bool, str]:
     """Voer alleen de vaste `space ask`-route uit met gevalideerde slug; geen shell."""
     ok, out, _ask_id = ask_space_with_id(slug, question)
+    return ok, out
+
+
+_ANSWER_ASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def answer_space(ask_id: str, reply: str) -> tuple[bool, str]:
+    """Beantwoord een openstaande ask via `space answer <id> <reply>`; geeft (ok, out)."""
+    ask_id = str(ask_id or "").strip()
+    reply = str(reply or "").strip()[:SPACE_ANSWER_MAX_CHARS]
+    if not _ANSWER_ASK_ID_RE.match(ask_id):
+        return False, f"ongeldig ask-id: {ask_id!r}"
+    if not reply:
+        return False, "leeg antwoord"
+    env = _space_env()
+    env["PI_SPACE_SLUG"] = "discord"
+    try:
+        proc = subprocess.run(
+            [SPACE_BIN, "answer", ask_id, reply],
+            env=env,
+            cwd=PROJECT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except Exception as exc:
+        msg = sanitize(f"space answer fout: {exc!r}")
+        print(msg, file=sys.stderr, flush=True)
+        return False, msg
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    out = (stdout or stderr).strip()
+    ok = proc.returncode == 0
+    if ok:
+        print(sanitize(f"space answer ok: {out[:200]}"), file=sys.stderr, flush=True)
+    else:
+        print(sanitize(f"space answer mislukt (rc={proc.returncode}): out={out[:300]!r} err={stderr[:300]!r}"),
+              file=sys.stderr, flush=True)
     return ok, out
 
 
@@ -2207,16 +2363,18 @@ def ask_space_tracked(slug: str, question: str, channel_id, message_id,
 
 
 _SPACE_DIRECTIVE_RE = re.compile(
-    r"\[\[\s*(SPACE_ASK|SPACE_BOSS)\s*:\s*(.*?)\s*\]\]",
+    r"\[\[\s*(SPACE_ASK|SPACE_BOSS|SPACE_ANSWER)\s*:\s*(.*?)\s*\]\]",
     re.IGNORECASE | re.DOTALL,
 )
 
 
 def parse_space_directives(reply: str) -> tuple[str, list[dict]]:
-    """Haal [[SPACE_ASK: <slug>|<vraag>]] en [[SPACE_BOSS: <tekst>]] uit een antwoord.
+    """Haal [[SPACE_ASK: <slug>|<vraag>]], [[SPACE_BOSS: <tekst>]] en
+    [[SPACE_ANSWER: <ask-id>|<antwoord>]] uit een antwoord.
 
     Geeft (schone tekst zonder directives, directives in volgorde). Spaties rond ':' en
-    '|' mogen, de vraag mag meerdere regels bevatten (max 1500 tekens), boss-tekst max 500.
+    '|' mogen, de vraag/het antwoord mag meerdere regels bevatten (max 1500 tekens),
+    boss-tekst max 500.
     """
     directives: list[dict] = []
 
@@ -2232,6 +2390,15 @@ def parse_space_directives(reply: str) -> tuple[str, list[dict]]:
             question = question.strip()[:SPACE_ASK_MAX_CHARS]
             if slug or question:
                 directives.append({"kind": "ask", "slug": slug, "text": question})
+        elif kind == "SPACE_ANSWER":
+            if "|" in body:
+                ask_id, answer = body.split("|", 1)
+            else:
+                ask_id, answer = body, ""
+            ask_id = ask_id.strip().lower()
+            answer = answer.strip()[:SPACE_ANSWER_MAX_CHARS]
+            if ask_id or answer:
+                directives.append({"kind": "answer", "id": ask_id, "text": answer})
         else:
             text = body[:SPACE_BOSS_MAX_CHARS]
             if text:
@@ -2244,18 +2411,26 @@ def parse_space_directives(reply: str) -> tuple[str, list[dict]]:
     return clean.strip(), directives
 
 
+def _directive_ok(result) -> bool:
+    """Een directive-functie geeft bool of (ok, out); beide tellen als ok."""
+    if isinstance(result, tuple):
+        return bool(result[0]) if result else False
+    return bool(result)
+
+
 def apply_space_directives(reply: str, *, author_name: str, known_spaces,
-                           ask_fn=None, boss_fn=None) -> tuple[str, list[str]]:
-    """Voer SPACE_ASK/SPACE_BOSS server-side uit en strip ze uit de tekst.
+                           ask_fn=None, boss_fn=None, answer_fn=None) -> tuple[str, list[str]]:
+    """Voer SPACE_ASK/SPACE_BOSS/SPACE_ANSWER server-side uit en strip ze uit de tekst.
 
     Geeft (schone tekst, eerlijke bevestigingen/meldingen in volgorde). Een onbekende
-    slug of een niet-owner SPACE_BOSS wordt niet uitgevoerd, maar wel gestript.
+    slug, een niet-owner SPACE_BOSS of SPACE_ANSWER wordt niet uitgevoerd, maar wel gestript.
     """
     clean, directives = parse_space_directives(reply)
     if not directives:
         return clean, []
     ask_fn = ask_fn or ask_space
     boss_fn = boss_fn or notify_boss
+    answer_fn = answer_fn or answer_space
     spaces = {str(s).strip().lower() for s in (known_spaces or ()) if str(s).strip()}
     notes: list[str] = []
     for d in directives:
@@ -2271,13 +2446,31 @@ def apply_space_directives(reply: str, *, author_name: str, known_spaces,
                 notes.append(f"Ik hebbe geen vraag veur {slug}.")
                 continue
             try:
-                ok = bool(ask_fn(slug, question))
+                ok = _directive_ok(ask_fn(slug, question))
             except Exception as exc:
                 print(sanitize(f"space ask directive mislukt: {exc!r}"), file=sys.stderr, flush=True)
                 ok = False
             notes.append(
                 f"Ik hebbe 't an {slug} evroagd." if ok
                 else f"Ik kreeg de vraag an {slug} nie weg."
+            )
+        elif kind == "answer":
+            ask_id = (d.get("id") or "").strip()
+            text = (d.get("text") or "").strip()[:SPACE_ANSWER_MAX_CHARS]
+            if not author_is_owner(author_name):
+                notes.append("Ik hebbe dat antwoord nie deur-egeven.")
+                continue
+            if not ask_id or not text:
+                notes.append("Ik kreeg 't antwoord nie weg.")
+                continue
+            try:
+                ok = _directive_ok(answer_fn(ask_id, text))
+            except Exception as exc:
+                print(sanitize(f"space answer directive mislukt: {exc!r}"), file=sys.stderr, flush=True)
+                ok = False
+            notes.append(
+                "Ik hebbe 't antwoord an de space deur-egeven." if ok
+                else "Ik kreeg 't antwoord nie weg."
             )
         elif kind == "boss":
             text = (d.get("text") or "").strip()[:SPACE_BOSS_MAX_CHARS]
@@ -2288,7 +2481,7 @@ def apply_space_directives(reply: str, *, author_name: str, known_spaces,
                 notes.append("Ik had niks um deur te geven.")
                 continue
             try:
-                ok = bool(boss_fn(text))
+                ok = _directive_ok(boss_fn(text))
             except Exception as exc:
                 print(sanitize(f"boss-melding mislukt: {exc!r}"), file=sys.stderr, flush=True)
                 ok = False
@@ -2311,13 +2504,18 @@ def notify_boss(text: str) -> bool:
     try:
         proc = subprocess.run(
             ["bash", "-c", '. "$1" >/dev/null 2>&1; space_boss_send discord "$2" >/dev/null 2>&1', "_", SPACE_LIB, text],
+            env=_space_env(),
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
+        if proc.returncode != 0:
+            print(sanitize(f"notify_boss mislukt (rc={proc.returncode}): {((proc.stderr or proc.stdout or '').strip())[:300]!r}"),
+                  file=sys.stderr, flush=True)
         return proc.returncode == 0
-    except Exception:
+    except Exception as exc:
+        print(sanitize(f"notify_boss fout: {exc!r}"), file=sys.stderr, flush=True)
         return False
 
 
@@ -3078,7 +3276,10 @@ def build_bot():
             history=history,
             reply_author=reply_author,
         )
-        context_block = build_context_block(spaces=known_spaces, members_text=members_text)
+        open_asks = await asyncio.to_thread(open_incoming_asks)
+        context_block = build_context_block(
+            spaces=known_spaces, members_text=members_text, open_asks=open_asks
+        )
         system_text = "\n\n".join(
             part for part in (
                 (persona or "").rstrip(),
@@ -3122,6 +3323,7 @@ def build_bot():
             known_spaces=known_spaces,
             ask_fn=_ask_directive,
             boss_fn=notify_boss,
+            answer_fn=answer_space,
         )
         clean_reply, directives = parse_media_directives(space_clean)
         clean_reply = combine_space_reply(clean_reply, space_notes)
