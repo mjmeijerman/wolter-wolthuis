@@ -1214,6 +1214,270 @@ def test_space_answer_and_open_asks():
     print("  space-answer-and-open-asks ok")
 
 
+
+class _FakeDiscordMessage:
+    def __init__(self, mid, channel_id, reference, content):
+        self.id = mid
+        self.channel = types.SimpleNamespace(id=channel_id)
+        self.reference = reference
+        self.content = content
+
+
+def _ref_obj(ref):
+    if isinstance(ref, dict):
+        return types.SimpleNamespace(message_id=ref.get("message_id"),
+                                     channel_id=ref.get("channel_id"))
+    return ref
+
+
+class _NonceChannel(_Channel):
+    """Nep-Discord: dedupliceert per kanaal op nonce en geeft het bericht terug."""
+
+    def __init__(self, cid=555, name="test"):
+        super().__init__(cid, name)
+        self.by_nonce = {}
+        self._next_id = 9000
+        self.fail_once_content = None
+        self._failed = False
+
+    async def send(self, *a, **k):
+        content = a[0] if a else k.get("content")
+        self.sent.append((content, k))
+        if (self.fail_once_content is not None
+                and content == self.fail_once_content and not self._failed):
+            self._failed = True
+            raise RuntimeError("netwerk weg")
+        nonce = k.get("nonce")
+        if nonce is not None and nonce in self.by_nonce:
+            return self.by_nonce[nonce]
+        self._next_id += 1
+        msg = _FakeDiscordMessage(self._next_id, self.id,
+                                  _ref_obj(k.get("reference")), content)
+        if nonce is not None:
+            self.by_nonce[nonce] = msg
+        return msg
+
+
+class _OldAckChannel(_Channel):
+    """Nep-Discord die altijd de oude ontvangstbevestiging teruggeeft (nonce-collisie)."""
+
+    async def send(self, *a, **k):
+        content = a[0] if a else k.get("content")
+        self.sent.append((content, k))
+        return _FakeDiscordMessage(8001, self.id, _ref_obj(k.get("reference")),
+                                   "Ik hebbe 't an jurysysteem evroagd.")
+
+
+def test_ask_answer_nonce_and_send_path():
+    # --- nonce: stabiel per ask-id + chunkindex, max 25, los van de ontvangstbevestiging ---
+    n0 = bot.ask_answer_nonce("2026-12-23-aaa111", 0)
+    assert 0 < len(n0) <= bot.ASK_ANSWER_NONCE_MAX == 25
+    assert n0 == bot.ask_answer_nonce("2026-12-23-aaa111", 0)
+    assert n0 != bot.ask_answer_nonce("2026-12-23-aaa111", 1)
+    assert n0 != bot.ask_answer_nonce("2026-12-23-bbb222", 0)
+    assert n0 != bot.reply_nonce(999)
+    long_nonce = bot.ask_answer_nonce("a" * 200, 42)
+    assert 0 < len(long_nonce) <= 25 and long_nonce != n0
+
+    kw = bot.ask_answer_kwargs(555, 999, nonce=n0)
+    assert kw["nonce"] == n0
+    ref_mid = kw["reference"].get("message_id") if isinstance(kw["reference"], dict) else kw["reference"].message_id
+    assert str(ref_mid) == "999"
+    _assert_no_mentions(kw["allowed_mentions"])
+
+    # --- verificatie van het teruggegeven bericht: id, kanaal, referentie, inhoud ---
+    chunk = "Antwoord van jurysysteem: ja"
+    good_ref = types.SimpleNamespace(message_id=999, channel_id=555)
+    good = _FakeDiscordMessage(7001, 555, good_ref, chunk)
+    ok, _reason = bot.verify_ask_answer_message(
+        good, chunk=chunk, channel_id=555, reply_to=999)
+    assert ok is True
+    bad_cases = [
+        (None, "geen bericht"),
+        (_FakeDiscordMessage(None, 555, good_ref, chunk), "zonder id"),
+        (_FakeDiscordMessage(7002, 556, good_ref, chunk), "kanaal"),
+        (_FakeDiscordMessage(7003, 555, types.SimpleNamespace(message_id=998, channel_id=555), chunk), "referentie"),
+        (_FakeDiscordMessage(7004, 555, None, chunk), "geen referentie"),
+        (_FakeDiscordMessage(7005, 555, types.SimpleNamespace(message_id=999, channel_id=556), chunk), "referentie-kanaal"),
+        (_FakeDiscordMessage(7006, 555, good_ref, "oude bevestiging"), "inhoud"),
+    ]
+    for msg, label in bad_cases:
+        ok, reason = bot.verify_ask_answer_message(
+            msg, chunk=chunk, channel_id=555, reply_to=999)
+        assert ok is False and reason, label
+
+    async def scenario():
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            asks_dir = tmpdir / "asks"
+            asks_dir.mkdir()
+            old = {
+                "STATE_FILE": bot.STATE_FILE,
+                "PENDING_ASKS_FILE": bot.PENDING_ASKS_FILE,
+                "ASKS_DIR": bot.ASKS_DIR,
+                "ask_space_with_id": bot.ask_space_with_id,
+                "list_spaces": bot.list_spaces,
+                "list_spaces_cached": bot.list_spaces_cached,
+                "notify_boss": bot.notify_boss,
+                "deepseek_chat": bot.deepseek_chat,
+                "openrouter_chat": bot.openrouter_chat,
+                "message_text": bot.message_text,
+            }
+
+            def write_answer(directory, aid, reply):
+                (directory / f"{aid}.json").write_text(json.dumps({
+                    "id": aid, "status": "answered", "replies": [{"reply": reply}],
+                }), encoding="utf-8")
+
+            try:
+                install_fake_discord()
+                bot.PENDING_ASKS_FILE = tmpdir / "pending_asks.json"
+                bot.ASKS_DIR = asks_dir
+                bot.STATE_FILE = tmpdir / "state.json"
+                bot.list_spaces = lambda: {"discord", "jurysysteem"}
+                bot.list_spaces_cached = lambda *a, **k: {"discord", "jurysysteem"}
+                bot.notify_boss = lambda text: True
+                bot.message_text = lambda data: data
+                bot.openrouter_chat = lambda messages, **k: "Ik kan 't kiek'n."
+                counter = {"n": 0}
+
+                def fake_ask(slug, question):
+                    counter["n"] += 1
+                    aid = f"2026-12-23-ans{counter['n']:03d}"
+                    return True, f"ask {aid} → {slug}", aid
+
+                bot.ask_space_with_id = fake_ask
+                bot_user = types.SimpleNamespace(id=111, bot=True)
+
+                # pad 1: natuurlijke taal ("vraag <slug>: ...") → ack, dan antwoord in het kanaal
+                built, _hist = bot.build_bot()
+                ch = _NonceChannel(555)
+                built._channels[555] = ch
+                bot.deepseek_chat = lambda messages, **k: "Ik hebbe 't evroagd."
+                m1 = _Msg(5101, _Author(456, "Piet"), "vraag jurysysteem: waarom? <@111>",
+                          mentions=[bot_user], channel=ch)
+                await built.events["on_message"](m1)
+                assert len(ch.sent) == 1 and "evroagd" in ch.sent[0][0]
+                ack_nonce = ch.sent[0][1].get("nonce")
+                assert ack_nonce == bot.reply_nonce(5101)
+                aid1 = "2026-12-23-ans001"
+                rec = bot.load_pending_asks()["items"][aid1]
+                assert rec["channel"] == 555 and rec["message"] == 5101
+                assert rec["delivered"] is False
+                write_answer(asks_dir, aid1, "Omdat de CSS ontbreekt.")
+                assert await built.ask_poll_once() == [aid1]
+                assert len(ch.sent) == 2
+                ans_content, ans_kw = ch.sent[1]
+                assert ans_content == "Antwoord van jurysysteem: Omdat de CSS ontbreekt."
+                assert ans_kw["nonce"] == bot.ask_answer_nonce(aid1, 0)
+                assert ans_kw["nonce"] != ack_nonce
+                assert ch.by_nonce[ans_kw["nonce"]].id != ch.by_nonce[ack_nonce].id
+                ref = ch.by_nonce[ans_kw["nonce"]].reference
+                assert str(ref.message_id) == "5101" and str(ref.channel_id) == "555"
+                _assert_no_mentions(ans_kw["allowed_mentions"])
+                assert bot.load_pending_asks()["items"][aid1]["delivered"] is True
+                # tweede poll: niets meer, geen duplicaat
+                assert await built.ask_poll_once() == []
+                assert len(ch.sent) == 2
+
+                # pad 2: SPACE_ASK-directive uit het model → ack, dan antwoord
+                built2, _hist2 = bot.build_bot()
+                ch2 = _NonceChannel(555)
+                built2._channels[555] = ch2
+                bot.deepseek_chat = lambda messages, **k: (
+                    "[[SPACE_ASK: jurysysteem|waarom nog een keer?]]"
+                )
+                m2 = _Msg(5201, _Author(456, "Piet"), "hoe zit dat? <@111>",
+                          mentions=[bot_user], channel=ch2)
+                await built2.events["on_message"](m2)
+                assert len(ch2.sent) == 1 and "evroagd" in ch2.sent[0][0]
+                ack_nonce2 = ch2.sent[0][1].get("nonce")
+                assert ack_nonce2 == bot.reply_nonce(5201)
+                aid2 = "2026-12-23-ans002"
+                rec2 = bot.load_pending_asks()["items"][aid2]
+                assert rec2["message"] == 5201 and rec2["delivered"] is False
+                write_answer(asks_dir, aid2, "Omdat de CSS nu wel klopt.")
+                assert await built2.ask_poll_once() == [aid2]
+                assert len(ch2.sent) == 2
+                ans2_content, ans2_kw = ch2.sent[1]
+                assert "Omdat de CSS nu wel klopt." in ans2_content
+                assert ans2_kw["nonce"] == bot.ask_answer_nonce(aid2, 0)
+                assert ans2_kw["nonce"] != ack_nonce2
+                assert ans2_kw["nonce"] != ans_kw["nonce"]
+                assert bot.load_pending_asks()["items"][aid2]["delivered"] is True
+
+                # --- meerdere delen + oude bevestiging/mismatch + retry idempotent ---
+                asks2 = tmpdir / "asks2"
+                asks2.mkdir()
+                pending2 = tmpdir / "pending2.json"
+                bot.add_pending_ask("2026-12-23-multi1", "jurysysteem", "?",
+                                    channel_id=557, message_id=6001, path=pending2)
+                long_reply = "x" * 2000
+                write_answer(asks2, "2026-12-23-multi1", long_reply)
+                text = f"Antwoord van jurysysteem: {long_reply}"
+                chunks = bot.split_message(text)
+                assert len(chunks) == 2
+                send_fn = built.events["send_ask_answer"]
+
+                # oude bevestiging terug → inhoud klopt niet → blijft pending, veilig gelogd
+                old_ch = _OldAckChannel(557)
+                built._channels[557] = old_ch
+                assert await bot.deliver_ask_answers(
+                    send_fn, pending_path=pending2, asks_dir=asks2) == []
+                assert bot.load_pending_asks(pending2)["items"]["2026-12-23-multi1"]["delivered"] is False
+
+                # deel 0 lukt, deel 1 faalt → pending; retry hergebruikt deel 0 (zelfde nonce)
+                ch3 = _NonceChannel(557)
+                built._channels[557] = ch3
+                ch3.fail_once_content = chunks[1]
+                assert await bot.deliver_ask_answers(
+                    send_fn, pending_path=pending2, asks_dir=asks2) == []
+                assert bot.load_pending_asks(pending2)["items"]["2026-12-23-multi1"]["delivered"] is False
+                assert list(ch3.by_nonce) == [bot.ask_answer_nonce("2026-12-23-multi1", 0)]
+                assert len(ch3.sent) == 2
+
+                assert await bot.deliver_ask_answers(
+                    send_fn, pending_path=pending2, asks_dir=asks2) == ["2026-12-23-multi1"]
+                assert bot.load_pending_asks(pending2)["items"]["2026-12-23-multi1"]["delivered"] is True
+                assert len(ch3.by_nonce) == 2  # geen duplicaat van deel 0
+                stored = list(ch3.by_nonce.values())
+                assert sorted(m.content for m in stored) == sorted(chunks)
+                for msg in stored:
+                    assert str(msg.channel.id) == "557"
+                    assert str(msg.reference.message_id) == "6001"
+                assert len(ch3.sent) == 4  # 2 van poging 1 + deel 0 hergebruikt + deel 1
+
+                # tweede poll niets meer; andere ask krijgt eigen nonce en eigen bericht
+                assert await bot.deliver_ask_answers(
+                    send_fn, pending_path=pending2, asks_dir=asks2) == []
+                pending3 = tmpdir / "pending3.json"
+                bot.add_pending_ask("2026-12-23-multi2", "jurysysteem", "?",
+                                    channel_id=557, message_id=6002, path=pending3)
+                write_answer(asks2, "2026-12-23-multi2", "kort antwoord")
+                assert await bot.deliver_ask_answers(
+                    send_fn, pending_path=pending3, asks_dir=asks2) == ["2026-12-23-multi2"]
+                last_content, last_kw = ch3.sent[-1]
+                assert last_content == "Antwoord van jurysysteem: kort antwoord"
+                assert last_kw["nonce"] == bot.ask_answer_nonce("2026-12-23-multi2", 0)
+                assert last_kw["nonce"] != bot.ask_answer_nonce("2026-12-23-multi1", 0)
+                assert len(ch3.by_nonce) == 3
+                assert str(ch3.by_nonce[last_kw["nonce"]].reference.message_id) == "6002"
+            finally:
+                bot.STATE_FILE = old["STATE_FILE"]
+                bot.PENDING_ASKS_FILE = old["PENDING_ASKS_FILE"]
+                bot.ASKS_DIR = old["ASKS_DIR"]
+                bot.ask_space_with_id = old["ask_space_with_id"]
+                bot.list_spaces = old["list_spaces"]
+                bot.list_spaces_cached = old["list_spaces_cached"]
+                bot.notify_boss = old["notify_boss"]
+                bot.deepseek_chat = old["deepseek_chat"]
+                bot.openrouter_chat = old["openrouter_chat"]
+                bot.message_text = old["message_text"]
+
+    asyncio.run(scenario())
+    print("  answer nonce and send path ok")
+
+
 def main():
     tests = [
         test_mention_filtering,
@@ -1224,6 +1488,7 @@ def main():
         test_existing_features_and_flow,
         test_space_directives_and_asks,
         test_space_answer_and_open_asks,
+        test_ask_answer_nonce_and_send_path,
     ]
     for test in tests:
         test()

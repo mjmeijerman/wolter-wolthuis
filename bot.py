@@ -12,6 +12,8 @@ import argparse
 import asyncio
 import base64
 import datetime as _dt
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -2652,16 +2654,34 @@ def collect_ask_answers(pending_path: Path | None = None, asks_dir=None) -> list
     return out
 
 
-async def deliver_ask_answers(send_fn, *, pending_path: Path | None = None, asks_dir=None) -> list[str]:
-    """Stuur antwoorden via send_fn(channel, reply_to, text) en markeer ze delivered.
+def _send_accepts_ask_id(send_fn) -> bool:
+    """True als send_fn een ask_id keyword accepteert (of **kwargs heeft)."""
+    try:
+        sig = inspect.signature(send_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return "ask_id" in sig.parameters
 
-    Bij een fout: lokaal loggen en niet als delivered markeren, zodat het later opnieuw gaat.
+
+async def deliver_ask_answers(send_fn, *, pending_path: Path | None = None, asks_dir=None) -> list[str]:
+    """Stuur antwoorden via send_fn(channel, reply_to, text[, ask_id]) en markeer ze delivered.
+
+    send_fn moet pas slagen (geen exception) als alle delen verstuurd en gecontroleerd zijn.
+    Bij een fout of niet-bevestigd bericht: lokaal veilig loggen en pending laten, zodat een
+    latere poll het opnieuw probeert (idempotent dankzij de stabiele nonce per deel).
     """
     answers = await asyncio.to_thread(collect_ask_answers, pending_path, asks_dir)
+    give_ask_id = _send_accepts_ask_id(send_fn)
     delivered: list[str] = []
     for ans in answers:
         try:
-            await send_fn(ans["channel"], ans["reply_to"], ans["text"])
+            if give_ask_id:
+                await send_fn(ans["channel"], ans["reply_to"], ans["text"], ask_id=ans["ask_id"])
+            else:
+                await send_fn(ans["channel"], ans["reply_to"], ans["text"])
         except Exception as exc:
             print(sanitize(f"ask-antwoord {ans['ask_id']} sturen mislukt: {exc!r}"),
                   file=sys.stderr, flush=True)
@@ -2671,9 +2691,75 @@ async def deliver_ask_answers(send_fn, *, pending_path: Path | None = None, asks
     return delivered
 
 
-def ask_answer_kwargs(channel_id, reply_to, nonce_suffix: str = "") -> dict:
-    """Send-kwargs voor een antwoord-bericht: reply op het origineel, geen pings, nonce."""
+ASK_ANSWER_NONCE_MAX = 25
+
+
+def ask_answer_nonce(ask_id, chunk_index: int = 0) -> str:
+    """Stabiele, eigen nonce per antwoorddeel: uit ask-id + chunkindex, max 25 tekens.
+
+    Bewust los van reply_nonce(reply_to) ("a<message_id>"): anders dedupliceert Discord het
+    antwoord op dezelfde nonce en geeft hij de eerdere ontvangstbevestiging terug. Deterministisch,
+    dus een retry van hetzelfde deel geeft het bestaande bericht terug in plaats van een duplicaat.
+    """
+    raw = f"{ask_id}:{int(chunk_index)}".encode("utf-8")
+    digest = hashlib.sha1(raw).hexdigest()[:16]
+    return f"ans-{digest}"[:ASK_ANSWER_NONCE_MAX]
+
+
+def _attr_or_key(obj, key, default=None):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def verify_ask_answer_message(message, *, chunk, channel_id, reply_to) -> tuple[bool, str]:
+    """Controleer het teruggegeven Discord-bericht voor één antwoorddeel.
+
+    Checkt id, kanaal, referentie (reply op reply_to) en inhoud. Een oude bevestiging of een
+    mismatch geeft (False, reden) zodat het antwoord pending blijft en de retry idempotent is.
+    """
+    if message is None:
+        return False, "geen bericht terug"
+    mid = _attr_or_key(message, "id")
+    if mid is None or str(mid).strip() == "":
+        return False, "bericht zonder id"
+    msg_channel = _attr_or_key(message, "channel")
+    got_channel = (_attr_or_key(msg_channel, "id") if msg_channel is not None
+                   else _attr_or_key(message, "channel_id"))
+    if channel_id is not None:
+        if got_channel is None:
+            return False, "kanaal ontbreekt"
+        if str(got_channel) != str(channel_id):
+            return False, f"kanaal {got_channel} != {channel_id}"
+    if reply_to is not None:
+        ref = _attr_or_key(message, "reference")
+        if ref is None:
+            ref = _attr_or_key(message, "message_reference")
+        ref_mid = _attr_or_key(ref, "message_id")
+        if ref_mid is None:
+            return False, "referentie ontbreekt"
+        if str(ref_mid) != str(reply_to):
+            return False, f"referentie {ref_mid} != {reply_to}"
+        ref_ch = _attr_or_key(ref, "channel_id")
+        if ref_ch is not None and channel_id is not None and str(ref_ch) != str(channel_id):
+            return False, f"referentie-kanaal {ref_ch} != {channel_id}"
+    content = _attr_or_key(message, "content")
+    if content is None or content != chunk:
+        return False, "inhoud wijkt af"
+    return True, ""
+
+
+def ask_answer_kwargs(channel_id, reply_to, nonce: str | None = None,
+                      nonce_suffix: str = "") -> dict:
+    """Send-kwargs voor een antwoord-bericht: reply op het origineel, geen pings, eigen nonce."""
     kwargs: dict = {"allowed_mentions": allowed_mentions_object()}
+    if nonce:
+        kwargs["nonce"] = str(nonce)[:ASK_ANSWER_NONCE_MAX]
+    elif nonce_suffix:
+        base = reply_nonce(reply_to) if reply_to is not None else "a0"
+        kwargs["nonce"] = (base + nonce_suffix)[:ASK_ANSWER_NONCE_MAX]
     if reply_to is None:
         return kwargs
     ref = None
@@ -2690,7 +2776,6 @@ def ask_answer_kwargs(channel_id, reply_to, nonce_suffix: str = "") -> dict:
             "fail_if_not_exists": False,
         }
     kwargs["reference"] = ref
-    kwargs["nonce"] = reply_nonce(reply_to) + (nonce_suffix or "")
     return kwargs
 
 
@@ -2851,14 +2936,22 @@ def build_bot():
                 backfilled.add(channel.id)
 
     @bot.event
-    async def send_ask_answer(channel_id, reply_to, text):
+    async def send_ask_answer(channel_id, reply_to, text, ask_id=None):
         """Stuur één antwoord van een andere space als reply in het opgeslagen kanaal."""
         channel = bot.get_channel(int(channel_id)) if channel_id is not None else None
         if channel is None:
             raise RuntimeError(f"kanaal {channel_id} nie gevonden")
+        nonce_key = str(ask_id) if ask_id else f"{channel_id}:{reply_to}"
         for idx, chunk in enumerate(split_message(text)):
-            suffix = "" if idx == 0 else f"-{idx}"
-            await channel.send(chunk, **ask_answer_kwargs(channel_id, reply_to, suffix))
+            nonce = ask_answer_nonce(nonce_key, idx)
+            msg = await channel.send(chunk, **ask_answer_kwargs(channel_id, reply_to, nonce=nonce))
+            ok, reason = verify_ask_answer_message(
+                msg, chunk=chunk, channel_id=channel_id, reply_to=reply_to)
+            if not ok:
+                print(sanitize(
+                    f"ask-antwoord {nonce_key} deel {idx} niet bevestigd: {reason}"
+                ), file=sys.stderr, flush=True)
+                raise RuntimeError(f"antwoord deel {idx} niet bevestigd: {reason}")
         try:
             cid = int(channel_id)
         except (TypeError, ValueError):
