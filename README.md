@@ -72,15 +72,27 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
 ## Pi-harness koppeling
 
 - `@Wolter vraag <slug>: <vraag>` of `@Wolter vraag het aan <slug> <vraag>`: valideert `<slug>` tegen
-  `/home/mark/.pi/bin/space list --json` en voert `/home/mark/.pi/bin/space ask <slug> "<vraag>"` uit
-  met `PI_SPACE_SLUG=discord` en cwd `/home/mark/projects/discord`. Bestaat de slug niet, dan is het
-  geen commando: Wolter valt terug op gewone chat.
+  `/home/mark/.pi/bin/space list --json`. De vraag gaat standaard naar de **Overleg-tab** van de
+  doelspace (ook je eigen space `discord` mag rechtstreeks; de self-ask-weigering van de CLI geldt
+  hier niet). Bestaat de slug niet, dan is het geen commando: Wolter valt terug op gewone chat.
+- Expliciete tab: `vraag aan de Boss van <slug>: ...` / `vraag de Boss van <slug>: ...` gaat naar de
+  Boss-tab; `vraag aan de overleg-tab van <slug>: ...` expliciet naar de Overleg-tab. Ontbreekt de
+  space of is de tab onduidelijk (bijv. `vraag aan de boss of ...`), dan vraag je kort welke space
+  en welke tab (Overleg of Boss) bedoeld is: geen gok en geen valse bevestiging.
 - Vulwoorden tussen `vraag` en de slug mogen ook (`parse_space_command`): `vraag eens aan <slug>: ...`,
   `vraag es aan <slug> ...`, `vraag het eens aan <slug> ...`, `vraag nog een keer aan <slug>: ...`,
   `vraag 's aan <slug>: ...`. `vraag nog een keer` zonder slug blijft gewone chat.
-- **Space-directives (server-side, altijd gestript)**: het model vraagt een andere space om iets met
-  `[[SPACE_ASK: <slug>|<vraag>]]` (spaties rond `:` en `|` mogen, case-insensitive, vraag mag meerdere
-  regels, max 1500 tekens), beantwoordt een inkomende ask met
+- **Externe blokkade (harness-CLI)**: `/home/mark/.pi/bin/space ask` weigert een self-ask
+  (`[ "$target" = "$self" ] && die`) en stuurt altijd naar de Boss-tab (`space_boss_send`); er is
+  geen tab-optie. Daarom doet de bot de ask-route zelf: `create_ask_record` schrijft hetzelfde
+  `asks/<id>.json`-record (`YYYY-MM-DD-<6 hex>`, `from: discord`, `to`, `question`, `status: open`,
+  `replies: []`) en `_space_role_send` stuurt `ask <id> from discord: <vraag>` met
+  `space-lib.sh` `space_herdr_terminals` + `space_role_terminal <slug> <overleg|boss>` + `hc send`
+  (vaste argumentenlijst, gevalideerde slug, geen shell-interpolatie).
+- **Space-directives (server-side, altijd gestript)**: het model vraagt een space om iets met
+  `[[SPACE_ASK: <slug>|<vraag>]]` (standaard Overleg-tab; expliciet Boss met
+  `[[SPACE_ASK: boss:<slug>|<vraag>]]`; spaties rond `:` en `|` mogen, case-insensitive, vraag mag
+  meerdere regels, max 1500 tekens), beantwoordt een inkomende ask met
   `[[SPACE_ANSWER: <ask-id>|<antwoord>]]` (zelfde spaties/case, antwoord max 1500 tekens) en bereikt de
   Boss van discord met `[[SPACE_BOSS: <tekst>]]` (max 500 tekens).
   `parse_space_directives` stript ze uit het antwoord (tekstpad én mediapad); `apply_space_directives`
@@ -102,8 +114,12 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
   shell, vaste argumentenlijst). Mislukkingen en korte successen van `space ask`/`space answer` en
   `notify_boss` gaan gesanitiseerd naar `sys.stderr` (`journalctl --user -u wolter`), met returncode en
   uitvoer.
-- **Antwoord terug naar het kanaal**: de uitvoer van `space ask` is `ask <id> → <slug>`; `parse_ask_id`
-  haalt het id eruit, `ask_space_with_id` geeft `(ok, out, ask_id)` en `ask_space` blijft `(ok, out)`.
+- **Antwoord terug naar het kanaal**: de bot-side ask-route geeft `ask <id> → <slug>` terug;
+  `parse_ask_id` haalt het id uit CLI-uitvoer, `ask_space_with_id` geeft `(ok, out, ask_id)` en
+  `ask_space` blijft `(ok, out)`. Alle vraagpaden (natuurlijke taal en `SPACE_ASK`) gebruiken dezelfde
+  routering; `ask_space_tracked` is idempotent per Discord-bericht (tweede aanroep met dezelfde
+  slug/vraag/kanaal/bericht stuurt niets opnieuw) en een mislukte bezorging laat geen open
+  ask-record achter.
   Elke uitgevoerde ask wordt bewaard in `~/.local/state/wolter/pending_asks.json`
   (`WOLTER_PENDING_ASKS_FILE`, atomair geschreven, mode 600) met id, slug, vraag, kanaal-id,
   bericht-id, tijdstip en `delivered: false`. Een achtergrondtaak in de bot (start na `on_ready`,
@@ -120,8 +136,9 @@ en reageert alleen als hij genoemd wordt of als iemand op hem reageert.
 - Alleen mjmeijerman (`author.name == mjmeijerman`) mag `@Wolter akkoord <id>` / `@Wolter afkeuren <id>` sturen.
 - Weigeringen en akkoord/afkeur sturen een korte regel naar de Boss-tab van space `discord` via
   `space-lib.sh` `space_boss_send discord '<tekst>'` (faalt zacht).
-- Veiligheid: geen vrije shell op Discord-tekst; alleen vaste `space ask`/`space answer` met
-  gevalideerde slug/ask-id.
+- Veiligheid: geen vrije shell op Discord-tekst; alleen vaste argumentenlijsten met gevalideerde
+  slug/ask-id (`_SLUG_RE`, `^[a-z0-9][a-z0-9-]{0,63}$`); antwoorden via `SPACE_ANSWER` alleen van
+  mjmeijerman.
 - Env-vars: `WOLTER_PENDING_ASKS_FILE`, `WOLTER_ASKS_DIR`, `WOLTER_SPACES_DIR`,
   `WOLTER_ASK_POLL_INTERVAL`, `WOLTER_PENDING_FILE`, `WOLTER_SPACE_BIN`, `SPACES_CACHE_TTL`.
 

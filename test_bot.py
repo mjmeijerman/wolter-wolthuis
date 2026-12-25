@@ -1478,6 +1478,191 @@ def test_ask_answer_nonce_and_send_path():
     print("  answer nonce and send path ok")
 
 
+def test_eigen_vraag_overleg_routing():
+    # standaard Overleg; expliciete Boss/Overleg-tab in natuurlijke taal
+    assert bot.parse_space_command("vraag discord: hoe gaat het") == {
+        "type": "ask", "slug": "discord", "text": "hoe gaat het"}
+    boss = bot.parse_space_command("vraag aan de Boss van discord: hoe gaat het")
+    assert boss == {"type": "ask", "slug": "discord", "text": "hoe gaat het",
+                    "target": "boss"}, boss
+    boss2 = bot.parse_space_command("vraag de Boss van jurysysteem: waarom?")
+    assert boss2["slug"] == "jurysysteem" and boss2["text"] == "waarom?"
+    assert boss2["target"] == "boss"
+    ov = bot.parse_space_command("vraag aan de overleg-tab van discord: hoe gaat het")
+    assert ov["slug"] == "discord" and ov["target"] == "overleg"
+    # bestaande vreemde formulering blijft een ongeldige slug (chat), geen gok
+    assert bot.parse_space_command("vraag aan de discord boss of hij alles repareert")["slug"] == "de"
+
+    # directives: standaard Overleg (zelfde dict-vorm), boss: gaat naar Boss-tab
+    _c, ds = bot.parse_space_directives("[[SPACE_ASK: discord|hoi]]")
+    assert ds == [{"kind": "ask", "slug": "discord", "text": "hoi"}]
+    _c, ds_b = bot.parse_space_directives("[[SPACE_ASK: boss:jurysysteem|waarom?]]")
+    assert ds_b == [{"kind": "ask", "slug": "jurysysteem", "text": "waarom?",
+                     "target": "boss"}]
+
+    calls = []
+
+    def fake_ask(slug, question, target="overleg"):
+        calls.append((slug, question, target))
+        return True
+
+    text, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: discord|hoi]]\n[[SPACE_ASK: boss:jurysysteem|waarom?]]",
+        author_name="Piet", known_spaces={"discord", "jurysysteem"}, ask_fn=fake_ask)
+    assert calls == [("discord", "hoi", "overleg"), ("jurysysteem", "waarom?", "boss")]
+    assert text == "" and len(notes) == 2
+    # ontbrekende bestemming: korte vraag, geen gok en geen valse bevestiging
+    asked = []
+    _t, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: |hoi]]", author_name="Piet",
+        known_spaces={"discord", "jurysysteem"},
+        ask_fn=lambda s, q: asked.append((s, q)) or True)
+    assert asked == [] and "Welke space" in notes[0]
+    _t, notes = bot.apply_space_directives(
+        "[[SPACE_ASK: onbekend|hoi]]", author_name="Piet",
+        known_spaces={"discord", "jurysysteem"},
+        ask_fn=lambda s, q: asked.append((s, q)) or True)
+    assert asked == [] and "Welke space" in notes[0]
+
+    # _space_role_send: vaste bash-aanroep, argumenten gescheiden, geen shell-interpolatie
+    sent = []
+
+    class _OkProc:
+        returncode = 0
+        stdout = "t123\n"
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        sent.append((cmd, kw))
+        return _OkProc()
+
+    payload = "ask 1 from discord: hoi $(touch /tmp/x); echoot"
+    with mock.patch.object(bot.subprocess, "run", side_effect=fake_run):
+        ok, term = bot._space_role_send("discord", "overleg", payload)
+    assert ok is True and term == "t123"
+    cmd, kw = sent[0]
+    assert cmd[0] == "bash" and cmd[1] == "-c"
+    assert cmd[3:] == ["_", bot.SPACE_LIB, "discord", "overleg", payload]
+    assert "shell" not in kw
+    with mock.patch.object(bot.subprocess, "run", side_effect=AssertionError("geen subprocess")):
+        assert bot._space_role_send("../etc", "overleg", "x") == (False, "")
+        assert bot._space_role_send("discord", "verkeerd", "x") == (False, "")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        old = {
+            "ASKS_DIR": bot.ASKS_DIR,
+            "PENDING_ASKS_FILE": bot.PENDING_ASKS_FILE,
+            "STATE_FILE": bot.STATE_FILE,
+            "route": bot._space_role_send,
+            "list_spaces": bot.list_spaces,
+            "list_spaces_cached": bot.list_spaces_cached,
+            "notify_boss": bot.notify_boss,
+            "deepseek_chat": bot.deepseek_chat,
+            "openrouter_chat": bot.openrouter_chat,
+            "message_text": bot.message_text,
+        }
+        routes = []
+        bot.ASKS_DIR = tmpdir / "asks"
+        bot.PENDING_ASKS_FILE = tmpdir / "pending_asks.json"
+
+        def fake_role_send(slug, role, text):
+            routes.append((slug, role, text))
+            return True, "t-role"
+
+        bot._space_role_send = fake_role_send
+        try:
+            # eigen space rechtstreeks (self-ask) en standaard naar Overleg
+            ok, out, aid = bot.ask_space_with_id("discord", "hoe gaat het?")
+            assert ok is True and aid.count("-") == 3 and out == f"ask {aid} → discord"
+            rec = json.loads((bot.ASKS_DIR / f"{aid}.json").read_text(encoding="utf-8"))
+            assert rec["from"] == "discord" and rec["to"] == "discord"
+            assert rec["status"] == "open" and rec["target"] == "overleg"
+            assert routes[-1] == ("discord", "overleg", f"ask {aid} from discord: hoe gaat het?")
+
+            # antwoordretour: answered ask-record levert het antwoord voor de originele thread
+            rec["status"] = "answered"
+            rec["replies"] = [{"ts": "2026-12-25T00:00:00Z", "reply": "Ja, dat kan."}]
+            (bot.ASKS_DIR / f"{aid}.json").write_text(json.dumps(rec), encoding="utf-8")
+            bot.add_pending_ask(aid, "discord", "hoe gaat het?", 555, 4242)
+            answers = bot.collect_ask_answers()
+            assert len(answers) == 1 and answers[0]["ask_id"] == aid
+            assert answers[0]["channel"] == 555 and answers[0]["reply_to"] == 4242
+            assert answers[0]["text"] == "Antwoord van discord: Ja, dat kan."
+
+            # expliciete Boss gaat naar de Boss-tab
+            ok, _out, bid = bot.ask_space_with_id("jurysysteem", "waarom?", target="boss")
+            assert ok is True and routes[-1] == (
+                "jurysysteem", "boss", f"ask {bid} from discord: waarom?")
+            brec = json.loads((bot.ASKS_DIR / f"{bid}.json").read_text(encoding="utf-8"))
+            assert brec["target"] == "boss"
+
+            # ontbrekende live tab: geen ask-record, geen valse bevestiging
+            before = sorted(p.name for p in bot.ASKS_DIR.glob("*.json"))
+            bot._space_role_send = lambda s, r, t: (False, "")
+            ok, _out, failed_id = bot.ask_space_with_id("jurysysteem", "lastig?")
+            assert ok is False and failed_id == ""
+            assert sorted(p.name for p in bot.ASKS_DIR.glob("*.json")) == before
+
+            # idempotent: tweede keer zelfde bericht stuurt niet opnieuw
+            bot._space_role_send = fake_role_send
+            dedupe_path = tmpdir / "pending_dedupe.json"
+            sent_asks = []
+
+            def fake_ask_tracked(slug, question, target="overleg"):
+                sent_asks.append((slug, question, target))
+                return True, "", "2026-12-25-dup001"
+
+            ok1, id1 = bot.ask_space_tracked("discord", "nog eens?", 555, 4243,
+                                             ask_fn=fake_ask_tracked, path=dedupe_path)
+            ok2, id2 = bot.ask_space_tracked("discord", "nog eens?", 555, 4243,
+                                             ask_fn=fake_ask_tracked, path=dedupe_path)
+            assert ok1 is True and ok2 is True and id1 == id2 == "2026-12-25-dup001"
+            assert sent_asks == [("discord", "nog eens?", "overleg")]
+            assert list(bot.load_pending_asks(dedupe_path)["items"].keys()) == ["2026-12-25-dup001"]
+
+            # flow: natuurlijke taal eigen space + expliciete Boss + ontbrekende bestemming
+            install_fake_discord()
+            bot.STATE_FILE = tmpdir / "state.json"
+            bot.list_spaces = lambda: {"discord", "jurysysteem"}
+            bot.list_spaces_cached = lambda *a, **k: {"discord", "jurysysteem"}
+            bot.notify_boss = lambda text: True
+            bot.deepseek_chat = lambda messages, **k: "Ik kiek even."
+            bot.openrouter_chat = bot.deepseek_chat
+            bot.message_text = lambda data: data
+            routes.clear()
+            built, _hist = bot.build_bot()
+            ch = _Channel(555)
+            user = _Author(456, "Piet")
+            bot_user = types.SimpleNamespace(id=111, bot=True)
+            asyncio.run(built.events["on_message"](_Msg(
+                6101, user, "vraag discord: hoe gaat het <@111>",
+                mentions=[bot_user], channel=ch)))
+            assert routes and routes[-1][0] == "discord" and routes[-1][1] == "overleg"
+            assert ch.sent and "evroagd" in (ch.sent[0][0] or "")
+            asyncio.run(built.events["on_message"](_Msg(
+                6102, user, "vraag aan de Boss van discord: doe 's wat <@111>",
+                mentions=[bot_user], channel=ch)))
+            assert routes[-1][:2] == ("discord", "boss")
+            ch.sent.clear()
+            asyncio.run(built.events["on_message"](_Msg(
+                6103, user, "vraag aan de boss of hij dat doet <@111>",
+                mentions=[bot_user], channel=ch)))
+            assert ch.sent and "Welke space" in (ch.sent[0][0] or "")
+        finally:
+            bot.ASKS_DIR = old["ASKS_DIR"]
+            bot.PENDING_ASKS_FILE = old["PENDING_ASKS_FILE"]
+            bot.STATE_FILE = old["STATE_FILE"]
+            bot._space_role_send = old["route"]
+            bot.list_spaces = old["list_spaces"]
+            bot.list_spaces_cached = old["list_spaces_cached"]
+            bot.notify_boss = old["notify_boss"]
+            bot.deepseek_chat = old["deepseek_chat"]
+            bot.openrouter_chat = old["openrouter_chat"]
+            bot.message_text = old["message_text"]
+    print("  eigen vraag overleg routing ok")
+
+
 def main():
     tests = [
         test_mention_filtering,
@@ -1489,6 +1674,7 @@ def main():
         test_space_directives_and_asks,
         test_space_answer_and_open_asks,
         test_ask_answer_nonce_and_send_path,
+        test_eigen_vraag_overleg_routing,
     ]
     for test in tests:
         test()
