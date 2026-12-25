@@ -61,6 +61,8 @@ ASKS_DIR = Path(os.environ.get(
 ))
 ASK_POLL_INTERVAL = float(os.environ.get("WOLTER_ASK_POLL_INTERVAL", "10"))
 SPACE_ASK_MAX_CHARS = 1500
+ASK_TARGET_OVERLEG = "overleg"
+ASK_TARGET_BOSS = "boss"
 SPACE_BOSS_MAX_CHARS = 500
 SPACE_ANSWER_MAX_CHARS = 1500
 SPACE_OPEN_ASKS_LIMIT = 10
@@ -137,9 +139,13 @@ TRANSCRIPTION_INSTRUCTION = (
 )
 SPACE_DIRECTIVE_POLICY = (
     "## Andere spaces (directives)\n"
-    "Wil je een andere space iets vragen, zet dan exact `[[SPACE_ASK: <slug>|<vraag>]]` in je antwoord "
-    "(alleen bestaande slugs uit de space-lijst). De bot voert die server-side uit en geeft je het echte "
+    "Wil je een space iets vragen, zet dan exact `[[SPACE_ASK: <slug>|<vraag>]]` in je antwoord "
+    "(alleen bestaande slugs uit de space-lijst; je eigen space `discord` mag ook). De vraag gaat standaard "
+    "naar de Overleg-tab van die space. Alleen als iemand expliciet om de Boss vraagt, gebruik je "
+    "`[[SPACE_ASK: boss:<slug>|<vraag>]]` (Boss-tab). De bot voert die server-side uit en geeft je het echte "
     "resultaat terug; het antwoord van de andere space komt later automatisch in het kanaal. "
+    "Ontbreekt de space of is de tab onduidelijk, raad dan niet: vraag kort welke space en welke tab "
+    "(Overleg of Boss). "
     "Krijgt Meester Mark (mjmeijerman) in #wolter een vraag van een andere space (er staat een ask-id bij) "
     "en antwoordt hij daarop, zet dan exact `[[SPACE_ANSWER: <ask-id>|<antwoord>]]` in je antwoord. "
     "De bot voert die server-side uit en bevestigt eerlijk. Gebruik `SPACE_ASK` nooit om een antwoord op "
@@ -2163,6 +2169,21 @@ _TASK_RE = re.compile(
     r"^opdracht\s+aan\s+([a-z0-9-]+)\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL
 )
 _DECISION_RE = re.compile(r"^(akkoord|afkeuren)\s+#?(\d+)\b", re.IGNORECASE)
+# Expliciete tab in natuurlijke taal: "aan de Boss van <slug>: ..." / "vraag de Overleg-tab van <slug> ...".
+_ASK_TAB_WORD = r"(?:boss|overleg(?:-tab)?)"
+_ASK_TAB_VAN_RE = re.compile(
+    r"^" + _SPACE_LEAD + r"(?:aan\s+)?(?:de\s+)?(" + _ASK_TAB_WORD + r")"
+    r"\s+van\s+([a-z0-9-]+)\s*(?::\s*|\s+)(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ASK_TAB_NO_SPACE_RE = re.compile(
+    r"^\s*vraag\b.*\b(?:aan\s+)?de\s+" + _ASK_TAB_WORD + r"\b(?!\s+van\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+_DIRECTIVE_TAB_RE = re.compile(
+    r"^(?:aan\s+)?(?:de\s+)?(" + _ASK_TAB_WORD + r")\s*(?::\s*|\s+van\s+|\s+)([a-z0-9-]+)$",
+    re.IGNORECASE,
+)
 
 
 def valid_slug(slug: str, spaces: set[str] | list[str]) -> bool:
@@ -2247,6 +2268,11 @@ def parse_space_command(text: str) -> dict | None:
     m = _TASK_RE.match(t)
     if m:
         return {"type": "task", "slug": m.group(1).strip().lower(), "text": m.group(2).strip()}
+    m = _ASK_TAB_VAN_RE.match(t)
+    if m:
+        target = ASK_TARGET_BOSS if m.group(1).strip().lower() == "boss" else ASK_TARGET_OVERLEG
+        return {"type": "ask", "slug": m.group(2).strip().lower(), "text": m.group(3).strip(),
+                "target": target}
     m = _ASK_COLON_RE.match(t) or _ASK_PLAIN_RE.match(t)
     if m:
         return {"type": "ask", "slug": m.group(1).strip().lower(), "text": m.group(2).strip()}
@@ -2272,39 +2298,149 @@ def parse_ask_id(out: str) -> str:
     return m.group(1) if m else ""
 
 
-def ask_space_with_id(slug: str, question: str) -> tuple[bool, str, str]:
-    """Voer alleen de vaste `space ask`-route uit; geeft (ok, out, ask_id)."""
-    env = _space_env()
-    env["PI_SPACE_SLUG"] = "discord"
+def _ask_fn_takes_target(ask_fn) -> bool:
+    """True als ask_fn een `target`-parameter (of **kwargs) accepteert."""
+    try:
+        sig = inspect.signature(ask_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD or param.name == "target":
+            return True
+    return False
+
+
+def _call_ask_fn(ask_fn, slug: str, question: str, target: str = ASK_TARGET_OVERLEG):
+    """Roep ask_fn aan; geef de tab alleen mee als de functie die accepteert."""
+    target = (target or ASK_TARGET_OVERLEG).strip().lower()
+    if _ask_fn_takes_target(ask_fn):
+        return ask_fn(slug, question, target=target)
+    return ask_fn(slug, question)
+
+
+def _new_ask_id() -> str:
+    """`YYYY-MM-DD-<6 hex>`, hetzelfde id-formaat als `space ask` (space_ask_id)."""
+    return time.strftime("%Y-%m-%d", time.gmtime()) + "-" + os.urandom(3).hex()
+
+
+def create_ask_record(slug: str, question: str, *, target: str = ASK_TARGET_OVERLEG,
+                      asks_dir=None, ask_id: str | None = None,
+                      now: float | None = None) -> dict:
+    """Schrijf een ask-record in hetzelfde formaat als `space ask` (asks/<id>.json).
+
+    De vraag wordt in de asks-map van de vragende space (discord) gezet, zodat `space answer`
+    hem vindt en de antwoord-poller het antwoord in de oorspronkelijke Discord-thread zet.
+    """
+    slug = str(slug or "").strip().lower()
+    if not _SLUG_RE.match(slug):
+        raise ValueError(f"ongeldige slug: {slug!r}")
+    target = (target or ASK_TARGET_OVERLEG).strip().lower()
+    if target not in (ASK_TARGET_OVERLEG, ASK_TARGET_BOSS):
+        raise ValueError(f"onbekende tab: {target!r}")
+    directory = _asks_dir(asks_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    aid = str(ask_id or "").strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,63}$", aid):
+        aid = _new_ask_id()
+        while (directory / f"{aid}.json").exists():
+            aid = _new_ask_id()
+    rec = {
+        "id": aid,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time())),
+        "from": "discord",
+        "to": slug,
+        "question": str(question or "").strip()[:SPACE_ASK_MAX_CHARS],
+        "status": "open",
+        "replies": [],
+        "source_terminal": "",
+        "source_tab": "",
+        "target": target,
+    }
+    path = directory / f"{aid}.json"
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return rec
+
+
+def _space_role_send(slug: str, role: str, text: str) -> tuple[bool, str]:
+    """Stuur één regel naar de Overleg- of Boss-tab via space-lib's rolresolver en `hc send`.
+
+    Geen shell-interpolatie van gebruikersinvoer: slug/role/text gaan als losse argumenten mee.
+    """
+    slug = str(slug or "").strip().lower()
+    role = str(role or "").strip().lower()
+    if not _SLUG_RE.match(slug) or role not in (ASK_TARGET_OVERLEG, ASK_TARGET_BOSS):
+        return False, ""
+    script = (
+        '. "$1" >/dev/null 2>&1 || exit 2; '
+        'terms=$(space_herdr_terminals) || terms=""; '
+        'terminal=$(printf "%s" "$terms" | space_role_terminal "$2" "$3"); '
+        '[ -n "$terminal" ] || exit 3; '
+        'hc send "$terminal" "$4" >/dev/null 2>&1 || exit 4; '
+        'printf "%s" "$terminal"'
+    )
     try:
         proc = subprocess.run(
-            [SPACE_BIN, "ask", slug, question],
-            env=env,
-            cwd=PROJECT_DIR,
+            ["bash", "-c", script, "_", SPACE_LIB, slug, role, str(text or "")],
+            env=_space_env(),
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=15,
             check=False,
         )
     except Exception as exc:
-        msg = sanitize(f"space ask fout: {exc!r}")
+        print(sanitize(f"space rol-send fout: {exc!r}"), file=sys.stderr, flush=True)
+        return False, ""
+    if proc.returncode != 0:
+        print(sanitize(
+            f"space rol-send mislukt ({role} {slug}, rc={proc.returncode}): "
+            f"{((proc.stderr or proc.stdout or '').strip())[:300]!r}"
+        ), file=sys.stderr, flush=True)
+        return False, ""
+    return True, (proc.stdout or "").strip()
+
+
+def ask_space_with_id(slug: str, question: str,
+                      target: str = ASK_TARGET_OVERLEG) -> tuple[bool, str, str]:
+    """Bot-side ask-route: ask-record in ASKS_DIR + `hc send` naar Overleg (default) of Boss.
+
+    De harness-CLI `space ask` weigert een self-ask en stuurt altijd naar de Boss-tab; daarom
+    doet de bot dezelfde stappen zelf met de bestaande ask-record- en space-lib-afspraken.
+    Geeft (ok, out, ask_id).
+    """
+    slug = str(slug or "").strip().lower()
+    target = (target or ASK_TARGET_OVERLEG).strip().lower()
+    question = str(question or "").strip()[:SPACE_ASK_MAX_CHARS]
+    if not _SLUG_RE.match(slug):
+        return False, f"ongeldige space: {slug!r}", ""
+    if target not in (ASK_TARGET_OVERLEG, ASK_TARGET_BOSS):
+        return False, f"onbekende tab: {target!r}", ""
+    if not question:
+        return False, "lege vraag", ""
+    try:
+        rec = create_ask_record(slug, question, target=target)
+    except Exception as exc:
+        msg = sanitize(f"ask-record niet weggeschreven: {exc!r}")
         print(msg, file=sys.stderr, flush=True)
         return False, msg, ""
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-    out = (stdout or stderr).strip()
-    ok = proc.returncode == 0
-    if ok:
-        print(sanitize(f"space ask ok: {out[:200]}"), file=sys.stderr, flush=True)
-    else:
-        print(sanitize(f"space ask mislukt (rc={proc.returncode}): out={out[:300]!r} err={stderr[:300]!r}"),
-              file=sys.stderr, flush=True)
-    return ok, out, (parse_ask_id(stdout or out) if ok else "")
+    ok, _terminal = _space_role_send(slug, target, f"ask {rec['id']} from discord: {question}")
+    if not ok:
+        try:
+            (_asks_dir() / f"{rec['id']}.json").unlink()
+        except OSError:
+            pass
+        return False, f"space {slug} heeft geen live {target}-tab", ""
+    out = f"ask {rec['id']} → {slug}"
+    print(sanitize(f"space ask ok ({target}): {out[:200]}"), file=sys.stderr, flush=True)
+    return True, out, rec["id"]
 
 
-def ask_space(slug: str, question: str) -> tuple[bool, str]:
-    """Voer alleen de vaste `space ask`-route uit met gevalideerde slug; geen shell."""
-    ok, out, _ask_id = ask_space_with_id(slug, question)
+def ask_space(slug: str, question: str,
+              target: str = ASK_TARGET_OVERLEG) -> tuple[bool, str]:
+    """Bot-side ask-route met gevalideerde slug; geen shell-interpolatie."""
+    ok, out, _ask_id = ask_space_with_id(slug, question, target=target)
     return ok, out
 
 
@@ -2347,12 +2483,36 @@ def answer_space(ask_id: str, reply: str) -> tuple[bool, str]:
     return ok, out
 
 
+def _pending_ask_for(slug: str, question: str, channel_id, message_id,
+                     path: Path | None = None) -> dict | None:
+    """Bestaande open ask voor precies dit Discord-bericht/deze vraag, of None."""
+    if message_id is None:
+        return None
+    data = load_pending_asks(path)
+    for rec in (data.get("items") or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        if (rec.get("slug") == slug and rec.get("question") == question
+                and rec.get("channel") == channel_id and rec.get("message") == message_id):
+            return rec
+    return None
+
+
 def ask_space_tracked(slug: str, question: str, channel_id, message_id,
-                      ask_fn=None, path: Path | None = None) -> tuple[bool, str]:
-    """Roep de ask-route aan en onthoud de open ask voor de antwoord-poller."""
+                      ask_fn=None, path: Path | None = None,
+                      target: str = ASK_TARGET_OVERLEG) -> tuple[bool, str]:
+    """Roep de ask-route aan en onthoud de open ask voor de antwoord-poller.
+
+    Idempotent per Discord-bericht: een tweede aanroep voor hetzelfde bericht/dezelfde vraag
+    stuurt niets opnieuw en geeft het bestaande ask-id terug.
+    """
+    target = (target or ASK_TARGET_OVERLEG).strip().lower()
     ask_fn = ask_fn or ask_space_with_id
+    existing = _pending_ask_for(slug, question, channel_id, message_id, path=path)
+    if existing:
+        return True, str(existing.get("id") or "")
     try:
-        ok, _out, ask_id = ask_fn(slug, question)
+        ok, _out, ask_id = _call_ask_fn(ask_fn, slug, question, target)
     except Exception as exc:
         print(sanitize(f"space ask fout: {exc!r}"), file=sys.stderr, flush=True)
         return False, ""
@@ -2385,13 +2545,23 @@ def parse_space_directives(reply: str) -> tuple[str, list[dict]]:
         body = (match.group(2) or "").strip()
         if kind == "SPACE_ASK":
             if "|" in body:
-                slug, question = body.split("|", 1)
+                slug_part, question = body.split("|", 1)
             else:
-                slug, question = body, ""
-            slug = slug.strip().lower()
+                slug_part, question = body, ""
+            slug_part = slug_part.strip().lower()
             question = question.strip()[:SPACE_ASK_MAX_CHARS]
+            target = ASK_TARGET_OVERLEG
+            m = _DIRECTIVE_TAB_RE.match(slug_part)
+            if m:
+                target = ASK_TARGET_BOSS if m.group(1).startswith("boss") else ASK_TARGET_OVERLEG
+                slug = m.group(2)
+            else:
+                slug = slug_part
             if slug or question:
-                directives.append({"kind": "ask", "slug": slug, "text": question})
+                directive = {"kind": "ask", "slug": slug, "text": question}
+                if target != ASK_TARGET_OVERLEG or m:
+                    directive["target"] = target
+                directives.append(directive)
         elif kind == "SPACE_ANSWER":
             if "|" in body:
                 ask_id, answer = body.split("|", 1)
@@ -2440,15 +2610,22 @@ def apply_space_directives(reply: str, *, author_name: str, known_spaces,
         if kind == "ask":
             slug = (d.get("slug") or "").strip().lower()
             question = (d.get("text") or "").strip()[:SPACE_ASK_MAX_CHARS]
+            target = (d.get("target") or ASK_TARGET_OVERLEG).strip().lower()
+            if target not in (ASK_TARGET_OVERLEG, ASK_TARGET_BOSS):
+                notes.append("Welke tab bedoel ie? Zeg Overleg of Boss.")
+                continue
             if not valid_slug(slug, spaces):
                 known = ", ".join(sorted(spaces)) or "(geen)"
-                notes.append(f"Die space '{slug or '?'}' ken ik nie. Bekend: {known}.")
+                if not slug:
+                    notes.append(f"Welke space en tab bedoel ie? Bekend: {known}.")
+                else:
+                    notes.append(f"Die space '{slug}' ken ik nie. Welke space/tab bedoel ie? Bekend: {known}.")
                 continue
             if not question:
                 notes.append(f"Ik hebbe geen vraag veur {slug}.")
                 continue
             try:
-                ok = _directive_ok(ask_fn(slug, question))
+                ok = _directive_ok(_call_ask_fn(ask_fn, slug, question, target))
             except Exception as exc:
                 print(sanitize(f"space ask directive mislukt: {exc!r}"), file=sys.stderr, flush=True)
                 ok = False
@@ -2851,8 +3028,9 @@ def resolve_pending(pid: int, action: str, author_name: str, path: Path | None =
             rec["decided_by"] = author_name
             save_pending(data, path)
             return "afgekeurd", rec
-    # akkoord: voer de vaste space ask-route uit
-    ask_fn = ask_fn or ask_space
+    # akkoord: voer de vaste space ask-route uit (opdrachten gaan naar de Boss-tab)
+    if ask_fn is None:
+        ask_fn = lambda slug, text: ask_space(slug, text, target=ASK_TARGET_BOSS)
     ok, _out = ask_fn(
         rec["slug"],
         f"OPDRACHT: {rec['text']} (aangevraagd door {rec['requester']}, goedgekeurd door {OWNER_NAME})",
@@ -3165,9 +3343,20 @@ def build_bot():
         # 0. Pi-harness koppeling: vraag aan space, opdracht, akkoord/afkeuren.
         #    Vraag/opdracht telt alleen als de slug echt bestaat; anders gewone chat.
         cmd = parse_space_command(text)
+        raw_cmd = cmd
         if cmd is not None and cmd.get("slug") is not None:
             spaces = await asyncio.to_thread(list_spaces)
             cmd = filter_space_command(cmd, spaces)
+            if cmd is None and raw_cmd and "target" in raw_cmd:
+                return (
+                    "Welke space en tab bedoel ie? Zeg bijvoorbeeld: "
+                    "'vraag <space>: <vraag>' of 'vraag aan de Boss van <space>: <vraag>'."
+                )
+        if cmd is None and _ASK_TAB_NO_SPACE_RE.match(text or ""):
+            return (
+                "Welke space bedoel ie? Zeg bijvoorbeeld: "
+                "'vraag <space>: <vraag>' of 'vraag aan de Boss van <space>: <vraag>'."
+            )
         if cmd is not None:
             # 0a. akkoord/afkeuren: alleen mjmeijerman.
             if cmd["type"] == "decision":
@@ -3203,6 +3392,7 @@ def build_bot():
             if cmd["type"] == "ask":
                 ok, _ask_id = await asyncio.to_thread(
                     ask_space_tracked, slug, cmd["text"], channel_id, msg_id,
+                    target=cmd.get("target", ASK_TARGET_OVERLEG),
                 )
                 if ok:
                     return (
@@ -3219,6 +3409,7 @@ def build_bot():
                         f"OPDRACHT: {task_text} (aangevraagd door {message.author.name}, goedgekeurd door {OWNER_NAME})",
                         channel_id,
                         msg_id,
+                        target=ASK_TARGET_BOSS,
                     )
                     if ok:
                         await asyncio.to_thread(
@@ -3403,9 +3594,11 @@ def build_bot():
             raw_reply = await asyncio.to_thread(deepseek_chat, deepseek_messages)
 
         # 3a. Space-directives server-side uitvoeren en altijd strippen.
-        def _ask_directive(slug: str, question: str) -> bool:
+        def _ask_directive(slug: str, question: str,
+                           target: str = ASK_TARGET_OVERLEG) -> bool:
             ok, _ask_id = ask_space_tracked(
                 slug, question, getattr(message.channel, "id", None), message_id,
+                target=target,
             )
             return ok
 
